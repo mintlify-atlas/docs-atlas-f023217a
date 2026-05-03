@@ -1,0 +1,170 @@
+---
+title: 'vLLM on RTX 3090 — setup, Genesis, and tuning'
+description: 'Set up vLLM for Qwen3.6-27B on a single or dual RTX 3090. Covers the nightly SHA pin, Genesis patches, KV cache types, MTP spec-decode, and tool calls.'
+---
+
+vLLM is the validated, production-grade path for Qwen3.6-27B on this stack. It gives you the deepest Qwen3-Next feature coverage available: TurboQuant 3-bit KV compression (enabling 198K-vision or 214K-text-only context on a single 24 GB card), MTP speculative decoding with ~80% per-position acceptance, full OpenAI API parity including vision and structured tool calls, and the Genesis patch tree that closes known compatibility edges. The trade-off is a ~9 GB Docker image, ~2 min cold-start, and a version pin you must maintain — but for production local work and anything that needs the full feature set, this is the right pick.
+
+## What ships in this repo
+
+- **vLLM nightly** pinned to `vllm/vllm-openai:nightly-7a1eb8ac2ec4ea69338c51dc7afd4b15010abfa8` (`0.20.1rc1.dev16+g7a1eb8ac2`, as of 2026-05-01). We pin to a specific SHA because nightly API surfaces drift between builds — bumping the pin requires re-validating all compose variants.
+- **Sandermage's Genesis v7.69 dev tip** ([commit `2db18df`](https://github.com/Sandermage/genesis-vllm-patches)) — mounted into vLLM's site-packages at container boot. Closes prefill cliffs, adds P64/P65/P66 bugfixes, and gates behavioral patches (P68/P69) behind opt-in env vars.
+- **`patch_inputs_embeds_optional.py`** — backport of [vllm#35975](https://github.com/vllm-project/vllm/pull/35975); skips the text-only `inputs_embeds` GPU buffer (~444 MiB freed at boot on the 180K + MTP K=3 path). Required for the Cliff 2 60K closure recipe.
+- **`patch_tolist_cudagraph.py`** — fixes a CUDA graph capture crash in TurboQuant continuation prefill on single-card stacks.
+- **6 compose variants** covering different context/feature/KV trade-offs (see table below).
+
+## Quick start
+
+```bash
+git clone https://github.com/noonghunna/club-3090.git
+cd club-3090
+bash scripts/setup.sh qwen3.6-27b
+bash scripts/launch.sh --variant vllm/long-text
+```
+
+Verify with:
+
+```bash
+bash scripts/verify-full.sh         # 8 functional checks (~1–2 min)
+bash scripts/bench.sh               # 3 warmups + 5 measured runs (narr + code)
+```
+
+## Compose variants
+
+| Compose file | Ctx | KV type | MTP | Vision | TPS (narr / code) | Use case |
+|---|---|---|---|---|---|---|
+| `docker-compose.yml` (default) | 48K | TQ3 | n=3 | ✅ | 50–53 / 66–70 | General use, tool agents ≥20K |
+| `docker-compose.long-vision.yml` | 145K | TQ3 | n=3 | ✅ | ~50 / ~65 | Vision with long context; Cliff 1 + Cliff 2 closed |
+| `docker-compose.long-text.yml` | 180K | TQ3 | n=3 | ❌ | ~50 / ~65 | IDE agents; default long-text recommendation |
+| `docker-compose.long-text-no-mtp.yml` | 200K | TQ3 | off | ❌ | ~45 / ~58 | Max context, slower decode |
+| `docker-compose.bounded-thinking.yml` | 180K | TQ3 | n=3 | ❌ | ~50 / ~65 | Structured-CoT grammar; ~30× cheaper think on coding |
+| `docker-compose.tools-text.yml` | 75K | fp8 | n=3 | ❌ | ~52 / ~68 | Cline / Cursor / Copilot, heavy RAG |
+| `docker-compose.dual.yml` | 262K | fp8 | n=3 | ✅ | 69 / 89 | Best general dual-card config |
+| `docker-compose.dual-turbo.yml` | 262K | TQ3 | n=3 | ✅ | ~269 agg. (4 streams) | 4 streams at full 262K |
+
+## Genesis patch tree
+
+Genesis is Sandermage's patch tree that mounts into vLLM's site-packages directory at container boot. You get it by running `setup.sh`, which clones the tree into `patches/genesis/` (gitignored). At container start, the entrypoint runs:
+
+```bash
+python3 -m vllm._genesis.patches.apply_all
+```
+
+The default composes enable **P64, P65, P66** (targeted bugfixes: streaming, memory savings, KV improvements). Two behavioral patches are gated behind opt-in env vars and are **not** enabled by default:
+
+```yaml
+environment:
+  # Long-ctx tool-call adherence patches — enable only after testing
+  # with your own streaming + large-prompt repro (see AGENTS.md).
+  - GENESIS_ENABLE_P68_AUTO_FORCE_TOOL=1
+  - GENESIS_ENABLE_P69_LONG_CTX_TOOL_REMINDER=1
+```
+
+<Warning>
+P68 and P69 rewrite `request.tool_choice` and inject prompt text. They override user intent and can produce empty `finish_reason=stop` responses on casual messages with `tool_choice: auto`. Do not enable them by default — only opt in after running a streaming repro on your workload.
+</Warning>
+
+## Key flags and tuning levers
+
+### `--max-model-len` and `--gpu-memory-utilization`
+
+These two flags are the most consequential knobs. `--max-model-len` sets the context ceiling; `--gpu-memory-utilization` controls how much VRAM the KV pool claims. Raising `--max-model-len` without also adjusting `--gpu-memory-utilization` can leave insufficient headroom for activation peaks (prefill cliffs).
+
+```yaml
+command: >
+  --max-model-len 48000
+  --gpu-memory-utilization 0.95
+```
+
+### `--kv-cache-dtype` — the biggest VRAM lever
+
+| KV type | Per-token bytes | Approx. ceiling on 24 GB | Notes |
+|---|---|---|---|
+| `bf16` (default) | ~55 KB | ~8K | Do not use on this hardware |
+| `fp8_e5m2` | ~28 KB | ~32K | Fast-chat and tools-text variants |
+| `turboquant_4bit_nc` | ~23 KB | ~84K | Untested on this stack — should work |
+| `turboquant_3bit_nc` ⭐ | ~17 KB | ~125K | Default TQ3 variant; enables 198K vision + 214K text-only |
+
+The 3-bit TurboQuant variant is what makes the high-context tiers reachable on a single 24 GB card. Lower bytes-per-token means more context, but also more dequant scratch and activation pressure — which is why the `--max-model-len` ceiling scales with KV type.
+
+### `--speculative-config` — MTP spec-decode
+
+```yaml
+command: >
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+```
+
+`n=3` is the empirical sweet spot on this model. At `n=4`, the fourth-position acceptance collapses to ~21%, which doesn't recoup the overhead. The Lorbus AutoRound quant ships `mtp.fc.weight` as BF16 (preserved precision), which gives the MTP head ~80% per-position acceptance at position 1 and an acceptance length of ~3.5. GPTQ-quantized MTP heads silently fail to load, yielding 0% draft acceptance.
+
+### Tool-call parsing flags
+
+```yaml
+command: >
+  --tool-call-parser qwen3_coder
+  --enable-auto-tool-choice
+```
+
+`--tool-call-parser qwen3_coder` selects the Qwen3-Next-aware parser that handles the model's native `<tool_call>` XML format. `--enable-auto-tool-choice` lets the server determine when to invoke tools without requiring `tool_choice: required` from the client.
+
+### Power cap
+
+```bash
+sudo nvidia-smi -pl 230 -i 0    # production default — quiet, cool
+sudo nvidia-smi -pl 330 -i 0    # ~+10% mean TPS during heavy sessions
+```
+
+Past 330 W: diminishing returns — SM clocks saturate near 1.9 GHz on 3090s.
+
+## Full compose flag example (default variant)
+
+```yaml
+services:
+  vllm:
+    image: vllm/vllm-openai:nightly-7a1eb8ac2ec4ea69338c51dc7afd4b15010abfa8
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=0
+      - GENESIS_ENABLE_P64_STREAMING_FIX=1
+      - GENESIS_ENABLE_P65_MEMORY_SAVINGS=1
+      - GENESIS_ENABLE_P66_KV_IMPROVEMENTS=1
+    volumes:
+      - /mnt/models/huggingface/qwen3.6-27b-autoround-int4:/model:ro
+      - ./patches/genesis:/opt/vllm-genesis:ro
+      - ./patches/patch_tolist_cudagraph.py:/app/patch_tolist_cudagraph.py:ro
+    ports:
+      - "8020:8000"
+    command: >
+      --model /model
+      --served-model-name qwen3.6-27b-autoround
+      --max-model-len 48000
+      --gpu-memory-utilization 0.95
+      --kv-cache-dtype turboquant_3bit_nc
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+      --tool-call-parser qwen3_coder
+      --enable-auto-tool-choice
+      --disable-custom-all-reduce
+      --dtype bfloat16
+```
+
+<Note>
+`--disable-custom-all-reduce` is required on PCIe-only hardware. Both 3090s are connected via PCIe; the custom all-reduce path assumes NVLink topology and fails silently without this flag.
+</Note>
+
+## Patches detail
+
+vLLM doesn't run cleanly on this model + hardware combination without three layers of patches:
+
+1. **`patch_tolist_cudagraph.py`** — fixes a CUDA graph capture crash in TurboQuant continuation prefill. Auto-applied by the container entrypoint on single-card stacks.
+2. **Genesis patch tree** (`patches/genesis/`, fetched by `setup.sh`) — Sandermage's patches applied at boot via `python3 -m vllm._genesis.patches.apply_all`.
+3. **Marlin pad-sub-tile-n** (`/opt/ai/vllm-src/`) — our [vllm#40361](https://github.com/vllm-project/vllm/pull/40361) patch fork, volume-mounted for dual-card composes only. Drops out as a dependency when the PR lands upstream.
+
+## When to switch engines
+
+You don't need to switch unless:
+
+- You need a lighter cold start or smaller footprint → [llama.cpp](/engines/llama-cpp)
+- You're on AMD / Intel / Apple Silicon → [llama.cpp](/engines/llama-cpp)
+- You want maximum context (262K) on a single 3090 → [llama.cpp + Q4\_K\_M + q4\_0 KV](/engines/llama-cpp#going-to-262k-context). Honest trade-off: you lose MTP spec-decode (~30% TPS) but gain ~5× the usable context.
+- You need high-throughput multi-tenant serving and RadixAttention scheduling → [SGLang](/engines/sglang) (currently blocked on Qwen3.6-27B — see watch list)
+
+For most local-LLM use cases on this model class, vLLM is the right pick.

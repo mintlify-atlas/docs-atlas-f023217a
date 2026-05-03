@@ -1,0 +1,399 @@
+---
+title: "club-3090 helper scripts reference"
+description: "Complete reference for every script in club-3090's scripts/ directory — setup, launch, switching, verification, benchmarking, and triage reporting."
+---
+
+The `scripts/` directory contains every tool you need to operate a club-3090 stack, from first-run setup through ongoing health monitoring and bug reporting. Each script is self-contained, idempotent where possible, and reads environment variables rather than requiring edits to the files themselves.
+
+## setup.sh
+
+Downloads model weights, clones the Genesis patch tree, and verifies every shard's SHA256 against the Hugging Face `x-linked-etag`. Run this once before your first boot.
+
+```bash
+bash scripts/setup.sh qwen3.6-27b
+```
+
+**Supported model names:** `qwen3.6-27b`
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MODEL_DIR` | `<repo>/models-cache` | Where weights are stored |
+| `HF_TOKEN` | unset | HF token for private repos (public model — usually unneeded) |
+| `SKIP_MODEL` | `0` | Set to `1` to skip the weight download |
+| `SKIP_GENESIS` | `0` | Set to `1` to skip cloning Genesis patches |
+| `WITH_DFLASH_DRAFT` | `0` | Set to `1` to also download `z-lab/Qwen3.6-27B-DFlash` (~1.75 GB; required only for `dual-dflash.yml` / `dual-dflash-noviz.yml`) |
+| `PREFLIGHT_DISK_GB` | `25` (or `28` with DFlash) | Required free space at `MODEL_DIR` |
+| `GENESIS_PIN` | `2db18df` | Genesis commit to pin to |
+
+### Custom model directory
+
+```bash
+MODEL_DIR=/mnt/models bash scripts/setup.sh qwen3.6-27b
+```
+
+### Including the DFlash draft model
+
+```bash
+WITH_DFLASH_DRAFT=1 bash scripts/setup.sh qwen3.6-27b
+```
+
+<Note>
+`setup.sh` is idempotent — re-running it skips steps already completed. If a shard fails SHA verification, delete `$MODEL_DIR/qwen3.6-27b-autoround-int4/` and re-run.
+</Note>
+
+---
+
+## launch.sh
+
+Interactive wizard that picks the right compose for your workload, boots it via `switch.sh`, then automatically runs `verify-full.sh` to confirm the server is serving correctly.
+
+### Interactive wizard (recommended for first-time users)
+
+```bash
+bash scripts/launch.sh
+```
+
+The wizard asks two questions — how many GPUs you have, and what your main workload is — then derives the right engine and variant automatically.
+
+### Direct variant launch (skip the wizard)
+
+```bash
+bash scripts/launch.sh --variant vllm/long-vision
+bash scripts/launch.sh --variant vllm/long-text
+bash scripts/launch.sh --variant llamacpp/default
+bash scripts/launch.sh --variant vllm/dual
+```
+
+### Partial flags (wizard fills in the rest)
+
+```bash
+bash scripts/launch.sh --engine vllm --cards 1
+bash scripts/launch.sh --engine llamacpp
+```
+
+### Skip post-launch verification
+
+```bash
+bash scripts/launch.sh --variant vllm/minimal --no-verify
+```
+
+### Skip pre-flight checks
+
+```bash
+bash scripts/launch.sh --no-preflight
+```
+
+<Tip>
+After your first run, skip the wizard entirely with `--variant`. Use `bash scripts/switch.sh --list` to see all available variant names.
+</Tip>
+
+<Note>
+`launch.sh` always runs `verify-full.sh` after boot unless you pass `--no-verify`. A few expected skip messages are normal: Genesis and MTP checks are skipped on `llamacpp/default`; the reasoning-field check may report empty on llama.cpp (the `<think>` block is emitted inline, not peeled into a separate field).
+</Note>
+
+---
+
+## switch.sh
+
+Stateless compose switcher. Brings down whatever's currently running, brings up the requested variant, and waits for `/v1/models` to respond before returning. Use this any time you want to change configs without re-running the full wizard.
+
+### Basic usage
+
+```bash
+bash scripts/switch.sh vllm/long-text
+bash scripts/switch.sh llamacpp/default
+```
+
+### Switch without waiting for ready
+
+```bash
+bash scripts/switch.sh vllm/dual --no-wait
+```
+
+### List all variants
+
+```bash
+bash scripts/switch.sh --list
+```
+
+### Bring everything down
+
+```bash
+bash scripts/switch.sh --down
+```
+
+### Variant table
+
+| Variant | Context | KV | Spec-decode | Notes |
+|---|---|---|---|---|
+| `vllm/default` | 48K | TQ3 | MTP K=3 | Safe default, vision |
+| `vllm/long-vision` | 198K | TQ3 | MTP K=3 | Long-ctx + vision |
+| `vllm/long-text` | 180K | TQ3 | MTP K=3 | Balanced MTP; Cliff 2 closed at 60K |
+| `vllm/long-text-no-mtp` | 200K | TQ3 | none | Max-context, more KV pool, slower decode |
+| `vllm/bounded-thinking` | 180K | TQ3 | MTP K=3 | FSM structured CoT (~30× cheaper think) |
+| `vllm/tools-text` | 75K | fp8 | MTP K=3 | IDE agents, FP8 KV path, PN8 enabled |
+| `vllm/minimal` | 32K | fp8 | none | No Genesis, no spec-decode — diagnostic stack |
+| `vllm/dual` | 262K | fp8 | MTP K=3 | TP=2, 2 streams, vision — recommended dual |
+| `vllm/dual-turbo` | 262K | TQ3 | MTP K=3 | TP=2, 4 streams, multi-tenant |
+| `vllm/dual-dflash` | 185K | FP16 | DFlash N=5 | Peak code TPS, vision |
+| `vllm/dual-dflash-noviz` | 200K | FP16 | DFlash N=5 | Peak code TPS, no vision, max ctx |
+| `llamacpp/default` | 262K | q4_0 | none | Q3_K_XL, no cliffs, ~21 TPS |
+
+### Default ports per variant
+
+| Variant | Default port |
+|---|---|
+| `vllm/default`, `vllm/long-vision`, `vllm/long-text`, `vllm/tools-text`, `vllm/minimal`, `llamacpp/default` | 8020 |
+| `vllm/long-text-no-mtp` | 8021 |
+| `vllm/dual` | 8010 |
+| `vllm/dual-turbo` | 8011 |
+| `vllm/dual-dflash` | 8012 |
+| `vllm/dual-dflash-noviz` | 8013 |
+
+### Override port
+
+```bash
+PORT=9876 bash scripts/switch.sh vllm/long-text
+```
+
+### Select a specific GPU
+
+```bash
+CUDA_VISIBLE_DEVICES=2 bash scripts/switch.sh vllm/default
+```
+
+### Dual-card with non-default card indices
+
+```bash
+CUDA_VISIBLE_DEVICES=2,3 bash scripts/switch.sh vllm/dual
+```
+
+---
+
+## verify.sh
+
+Quick four-check smoke test (~10 seconds). Confirms the server responds, Genesis patches applied, a basic completion returns "Paris", and tool calling populates `tool_calls[]`.
+
+```bash
+bash scripts/verify.sh
+```
+
+### Override endpoint or container
+
+```bash
+URL=http://localhost:8021 CONTAINER=vllm-qwen36-27b-long-text-no-mtp bash scripts/verify.sh
+```
+
+**Checks:**
+1. Server responds on `/v1/models`
+2. Genesis patches applied cleanly (`apply_all elapsed` in logs)
+3. Basic text completion returns "Paris"
+4. Tool calling populates `tool_calls[]` (not inline `<tool_call>` text)
+
+---
+
+## verify-full.sh
+
+Eight functional checks (~1–2 minutes). This is the script `launch.sh` runs automatically after every boot. Run it manually after any patch or vLLM image bump to confirm nothing regressed.
+
+```bash
+bash scripts/verify-full.sh
+```
+
+### Run with optional bench at the end
+
+```bash
+bash scripts/verify-full.sh --bench
+```
+
+### Skip tool-call check (for variants that don't support it)
+
+```bash
+SKIP_TOOLS=1 bash scripts/verify-full.sh
+```
+
+**Checks (in order):**
+1. Server reachable on `/v1/models`
+2. Genesis patches applied
+3. Basic completion — capital of France
+4. Tool calling — `tool_calls[]` populated with `get_weather`
+5. Streaming (SSE) — chunks add up to coherent text
+6. Thinking mode — `reasoning` and `content` both populated
+7. Output quality / cascade detection — 2K-token completion scanned for `<tool_call>` cascade and repetitive degeneracy
+8. MTP acceptance length — asserts mean AL ≥ 2.0 (spec-decode contributing)
+
+<Note>
+Checks 2 and 8 are skipped on `llamacpp/default` (no Genesis, no spec-decode). Check 6 may show `reasoning` as empty on llama.cpp — that's expected behavior, not a bug.
+</Note>
+
+---
+
+## verify-stress.sh
+
+Seven boundary-case checks (~5–10 minutes). Tests KV-cache and prefill-activation-memory paths that `verify-full.sh` doesn't exercise. Run before publishing, after any major patch bump, or when investigating prefill-OOM regressions.
+
+```bash
+bash scripts/verify-stress.sh
+```
+
+### Skip long-context ladder
+
+```bash
+SKIP_LONGCTX=1 bash scripts/verify-stress.sh
+```
+
+### Skip tool-response prefill test
+
+```bash
+SKIP_TOOL_PREFILL=1 bash scripts/verify-stress.sh
+```
+
+### Push tool-response prefill target larger
+
+```bash
+PREFILL_TARGET_CHARS=150000 bash scripts/verify-stress.sh
+```
+
+**Checks (in order):**
+1. Long-context needle small rungs (10K / 30K) — recall ladder at safe depths
+2. Tool response prefill OOM — multi-turn payload with ~25K-token mock tool message
+3. IDE-agent one-shot — synthetic Cline/OpenCode-shape prompt (catches Cliff 1 mech B)
+4. Multi-turn agent — 4-turn history, different inductor compile path
+5. LCB-coding shape — LeetCode-style problem, catches DS conv state crash
+6. Reasoning-heavy — math proof, `max_tokens=8192`, stresses spec-decode AL collapse
+7. Long-context needle large rungs (60K / 90K — Cliff 2 territory; runs last to preserve engine liveness for checks 1–6)
+
+<Warning>
+Check 7 (large needle rungs) can crash the engine on 24 GB single-card by hitting the hardware Cliff 2 wall at >60K. This is expected behavior — the check runs last specifically to preserve engine liveness for all preceding checks.
+</Warning>
+
+---
+
+## bench.sh
+
+Canonical TPS benchmark. Runs the narrative and code canonical prompts through 3 warmup runs followed by 5 measured runs each, then reports mean/std/CV for both `wall_TPS` and `decode_TPS` plus mean TTFT.
+
+```bash
+bash scripts/bench.sh
+```
+
+### Run only one prompt type
+
+```bash
+ONLY=narr bash scripts/bench.sh
+ONLY=code bash scripts/bench.sh
+```
+
+### Increase measured runs
+
+```bash
+RUNS=10 bash scripts/bench.sh
+```
+
+### Quiet mode (summaries only, no per-run lines)
+
+```bash
+QUIET=1 bash scripts/bench.sh
+```
+
+### Override endpoint or model
+
+```bash
+URL=http://localhost:8010 MODEL=qwen3.6-27b-autoround CONTAINER=vllm-qwen36-27b-dual bash scripts/bench.sh
+```
+
+**What it measures:**
+- `wall_TPS` = `completion_tokens / wall_time` — user-perceived speed including prefill cost
+- `decode_TPS` = `completion_tokens / (wall_time − TTFT)` — pure model decode rate, excluding prefill
+- TTFT — time to first token, measured via streaming
+
+**Canonical prompts and settings:**
+- Narrative: "Write a detailed 800-word essay explaining transformer attention." (`max_tokens=1000`)
+- Code: "Write a Python implementation of quicksort with comments explaining each step." (`max_tokens=800`)
+- `temperature=0.6, top_p=0.95`
+
+**Protocol:** 3 warmup + 5 measured runs per prompt. The bench script also captures GPU state via `nvidia-smi` and pulls the last 3 SpecDecoding metrics lines from the container logs at the end.
+
+<Note>
+Always capture per-card peak VRAM alongside TPS numbers. Run-to-run variance is ~5% (CV), so 5 measured runs after 3 warmups is the minimum for a trustworthy mean.
+</Note>
+
+---
+
+## health.sh
+
+Runtime health probe. Unlike `verify-full.sh` (which tests functionality), `health.sh` tells you about runtime state: whether the container is up, KV pool usage, recent MTP acceptance rate, last generation throughput, and any recent errors.
+
+```bash
+bash scripts/health.sh
+```
+
+### Continuous watch mode (refreshes every 5 seconds)
+
+```bash
+bash scripts/health.sh --watch
+```
+
+### Override endpoint
+
+```bash
+URL=http://localhost:8010 bash scripts/health.sh
+```
+
+**What it reports:**
+- API reachability on `/v1/models` and served model name + engine type
+- Container name, status, and uptime
+- Per-GPU VRAM bar chart (used / total MiB, utilization %, temperature)
+- vLLM runtime: latest KV cache %, last 5 spec-decode acceptance lengths (averaged), last gen throughput from logs
+- llama.cpp runtime: recent slot activity and decode TPS
+- Last 5 error/warning/critical lines from logs
+
+---
+
+## report.sh
+
+Generates a paste-ready markdown triage report for filing bug reports or sharing benchmark data. Captures system info, GPU hardware, Docker versions, Genesis pin, active container state, and boot log highlights. Paths, hostnames, usernames, and HF tokens are redacted by default.
+
+```bash
+bash scripts/report.sh
+```
+
+### Save to a file for pasting into a GitHub issue
+
+```bash
+bash scripts/report.sh > my-rig.md
+```
+
+### Add verify-full output
+
+```bash
+bash scripts/report.sh --verify
+```
+
+### Add bench output
+
+```bash
+bash scripts/report.sh --bench
+```
+
+### Add both verify and bench
+
+```bash
+bash scripts/report.sh --full
+```
+
+### Disable redaction (for internal sharing only)
+
+```bash
+bash scripts/report.sh --no-redact
+```
+
+### Override container auto-detection
+
+```bash
+bash scripts/report.sh --container vllm-qwen36-27b-long-text
+```
+
+**What the report includes:** OS, kernel, environment type (bare metal / WSL2 / VM), CPU + RAM, disk free at model dir, per-GPU hardware specs + power limits + topology, NVLink status, container runtime versions, club-3090 git commit + branch, Genesis pin, cached vLLM image digests, active container state + Python/torch/vLLM versions inside the container, and boot log highlights (Genesis apply results, KV pool sizing, engine config flags, recent warnings/errors).

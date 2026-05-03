@@ -1,0 +1,357 @@
+---
+title: "API client examples for club-3090"
+description: "Copy-pasteable code for talking to the club-3090 endpoint — curl, Python openai SDK, requests, TypeScript, and third-party client configuration."
+---
+
+The club-3090 endpoint is fully OpenAI-compatible. Anything that speaks `/v1/chat/completions` works without modification — just point `base_url` at `http://localhost:8020`. Both engines (vLLM and llama.cpp) advertise the same model name (`qwen3.6-27b-autoround`), so client code is identical regardless of which compose you're running.
+
+## `max_tokens` defaults — read this first
+
+Qwen3.6-27B is a thinking model. The `<think>...</think>` block before the answer routinely uses 2–4K tokens on medium reasoning, 4–8K on harder coding problems, and can exceed 16K on competition-grade problems. If `max_tokens` cuts the response off mid-think, the model never reaches the answer and the request looks like an "empty response" or truncated output.
+
+| Scenario | Recommended `max_tokens` |
+|---|---|
+| **Free thinking on** (default `long-text` / `long-vision` composes) | **8192 minimum.** Use 16384 for hard reasoning or competition-grade problems. |
+| **FSM bounded thinking** (`bounded-thinking.yml`) | **4096** is fine — the grammar caps the think block to a structured form of a few hundred tokens. |
+| **`enable_thinking: False`** | Set as tight as the answer needs (50–200 is typical). |
+| **Tool-using agents (multi-turn)** | 1024–2048 per turn. If a single turn needs >2K of thinking, the prompt structure probably needs work. |
+
+The examples below use `max_tokens: 200` for sanity-test prompts where thinking + answer fits comfortably. Real workloads should follow the table above.
+
+---
+
+## Quick curl sanity test
+
+```bash
+curl -sf http://localhost:8020/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3.6-27b-autoround",
+    "messages": [{"role": "user", "content": "Capital of France?"}],
+    "max_tokens": 200
+  }' | jq -r '.choices[0].message.content'
+```
+
+Expected: a sentence containing `Paris`. The 200-token headroom is intentional — Qwen3.6 thinks before answering by default, so even simple questions burn ~50–150 tokens inside `<think>...</think>` before reaching the answer. Pass `max_tokens: 30` only when you also disable thinking with `chat_template_kwargs: {"enable_thinking": false}`.
+
+---
+
+## Python — openai SDK
+
+Install the SDK first:
+
+```bash
+pip install openai
+```
+
+<Tabs>
+  <Tab title="Basic chat">
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8020/v1", api_key="not-needed")
+
+resp = client.chat.completions.create(
+    model="qwen3.6-27b-autoround",
+    messages=[{"role": "user", "content": "Write a haiku about tensor cores."}],
+    max_tokens=120,
+    temperature=0.6,
+    top_p=0.95,
+)
+print(resp.choices[0].message.content)
+```
+  </Tab>
+  <Tab title="Streaming">
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8020/v1", api_key="not-needed")
+
+stream = client.chat.completions.create(
+    model="qwen3.6-27b-autoround",
+    messages=[{"role": "user", "content": "Explain attention in 100 words."}],
+    max_tokens=300,
+    stream=True,
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta.content or ""
+    print(delta, end="", flush=True)
+print()
+```
+  </Tab>
+  <Tab title="Tool calling">
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8020/v1", api_key="not-needed")
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get current weather in a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+]
+
+resp = client.chat.completions.create(
+    model="qwen3.6-27b-autoround",
+    messages=[{"role": "user", "content": "What's the weather in Tokyo?"}],
+    tools=tools,
+    tool_choice="auto",
+    max_tokens=200,
+)
+
+msg = resp.choices[0].message
+if msg.tool_calls:
+    for tc in msg.tool_calls:
+        print(f"Call {tc.function.name}({tc.function.arguments})")
+else:
+    print(msg.content)
+```
+
+Tool calling works on both engines. vLLM uses `--tool-call-parser qwen3_coder`; llama.cpp uses `--jinja`. Both are enabled in the default composes.
+  </Tab>
+  <Tab title="Vision">
+```python
+import base64
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8020/v1", api_key="not-needed")
+
+img_b64 = base64.b64encode(Path("photo.png").read_bytes()).decode()
+
+resp = client.chat.completions.create(
+    model="qwen3.6-27b-autoround",
+    messages=[
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this image."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                },
+            ],
+        }
+    ],
+    max_tokens=200,
+    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+)
+print(resp.choices[0].message.content)
+```
+
+Both vLLM and llama.cpp auto-load the vision tower / mmproj when the compose is configured for vision. You can also pass an HTTP URL instead of base64.
+  </Tab>
+  <Tab title="Reasoning mode">
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8020/v1", api_key="not-needed")
+
+resp = client.chat.completions.create(
+    model="qwen3.6-27b-autoround",
+    messages=[{"role": "user", "content": "Solve: 7x + 14 = 49. Show your reasoning."}],
+    # FREE thinking on. 2048 fits easy math comfortably.
+    # Bump to 8192 for harder reasoning problems.
+    max_tokens=2048,
+    extra_body={"chat_template_kwargs": {"enable_thinking": True}},
+)
+msg = resp.choices[0].message
+print("Reasoning:", getattr(msg, "reasoning_content", "") or "(empty)")
+print("Answer:   ", msg.content)
+```
+
+<Note>
+Reasoning mode requires vLLM with Genesis patches. llama.cpp emits `<think>...</think>` tokens inline rather than peeling them into a separate `reasoning_content` field. If you need the split, use vLLM or post-process client-side.
+</Note>
+  </Tab>
+</Tabs>
+
+---
+
+## Python — requests (no SDK)
+
+For environments where you can't install the `openai` package:
+
+<Tabs>
+  <Tab title="Basic">
+```python
+import requests, json
+
+resp = requests.post(
+    "http://localhost:8020/v1/chat/completions",
+    headers={"Content-Type": "application/json"},
+    json={
+        "model": "qwen3.6-27b-autoround",
+        "messages": [{"role": "user", "content": "What is 17 × 23?"}],
+        "max_tokens": 50,
+    },
+    timeout=60,
+)
+print(resp.json()["choices"][0]["message"]["content"])
+```
+  </Tab>
+  <Tab title="Streaming">
+```python
+import requests, json
+
+with requests.post(
+    "http://localhost:8020/v1/chat/completions",
+    headers={"Content-Type": "application/json"},
+    json={
+        "model": "qwen3.6-27b-autoround",
+        "messages": [{"role": "user", "content": "Explain recursion briefly."}],
+        "stream": True,
+        "max_tokens": 200,
+    },
+    stream=True,
+) as r:
+    for line in r.iter_lines():
+        if not line or not line.startswith(b"data: "):
+            continue
+        payload = line[6:]
+        if payload == b"[DONE]":
+            break
+        chunk = json.loads(payload)
+        delta = chunk["choices"][0]["delta"].get("content", "")
+        print(delta, end="", flush=True)
+```
+  </Tab>
+</Tabs>
+
+---
+
+## TypeScript / Node — openai SDK
+
+```bash
+npm install openai
+```
+
+<Tabs>
+  <Tab title="Basic">
+```typescript
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "http://localhost:8020/v1",
+  apiKey: "not-needed",
+});
+
+const resp = await client.chat.completions.create({
+  model: "qwen3.6-27b-autoround",
+  messages: [{ role: "user", content: "Quicksort in Rust, please." }],
+  // FREE thinking is on by default. 4096 covers easy code-gen think+answer;
+  // 8192 is the safe default for harder coding problems. 800 traps mid-think.
+  max_tokens: 4096,
+  temperature: 0.6,
+  top_p: 0.95,
+});
+
+console.log(resp.choices[0].message.content);
+```
+  </Tab>
+  <Tab title="Streaming">
+```typescript
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "http://localhost:8020/v1",
+  apiKey: "not-needed",
+});
+
+const stream = await client.chat.completions.create({
+  model: "qwen3.6-27b-autoround",
+  messages: [{ role: "user", content: "Explain the CAP theorem." }],
+  max_tokens: 300,
+  stream: true,
+});
+
+for await (const chunk of stream) {
+  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
+}
+process.stdout.write("\n");
+```
+  </Tab>
+</Tabs>
+
+---
+
+## Connecting third-party clients
+
+<Tabs>
+  <Tab title="Open WebUI">
+Go to **Settings → Connections → Add OpenAI Connection** and enter:
+
+- **Base URL:** `http://localhost:8020/v1`
+  *(use `http://<host-ip>:8020/v1` from another machine on your LAN)*
+- **API Key:** anything — e.g., `sk-local` (the server doesn't validate it)
+- **Model:** `qwen3.6-27b-autoround`
+
+Vision, tool calling, and streaming all work through Open WebUI's standard flows.
+  </Tab>
+  <Tab title="Cline / Roo">
+In the Cline settings panel:
+
+- **API Provider:** OpenAI Compatible
+- **Base URL:** `http://localhost:8020/v1`
+- **API Key:** `sk-local` (any non-empty string)
+- **Model ID:** `qwen3.6-27b-autoround`
+
+Cline sends large tool returns (file reads, web fetches) up to ~25K tokens. The `vllm/long-text` variant (180K balanced + MTP K=3) handles these cleanly as of Genesis v7.69 — 33K, 50K, and 60K tool-prefill stress all pass. For one-shot prompts beyond 60K, switch to `llamacpp/default` (262K) or `vllm/dual-turbo` (262K + 4 streams).
+  </Tab>
+  <Tab title="Cursor">
+Go to **Settings → Models → Add OpenAI-compatible** and enter:
+
+- **Override OpenAI Base URL:** `http://localhost:8020/v1`
+- **Verify config:** click "Verify" — should list `qwen3.6-27b-autoround`
+- **Model name:** `qwen3.6-27b-autoround`
+
+Cursor's "Apply" feature works since tool calling is supported end-to-end.
+  </Tab>
+  <Tab title="LiteLLM / aider / Continue.dev">
+All three use the same pattern — OpenAI-compatible endpoint at `http://localhost:8020/v1`, any non-empty API key string. Confirmed working with the default compose.
+
+**LiteLLM proxy config:**
+
+```yaml
+model_list:
+  - model_name: qwen3.6-27b-autoround
+    litellm_params:
+      model: openai/qwen3.6-27b-autoround
+      api_base: http://localhost:8020/v1
+      api_key: sk-local
+```
+
+**aider:**
+
+```bash
+aider --openai-api-base http://localhost:8020/v1 \
+      --openai-api-key sk-local \
+      --model qwen3.6-27b-autoround
+```
+  </Tab>
+</Tabs>
+
+---
+
+## Security note: network binding
+
+The default composes bind to `0.0.0.0:8020` so other machines on your LAN can connect. **If you're on a shared, coffee-shop, or coworking network, this exposes your model to anyone who can route to your machine.**
+
+To restrict to localhost only, edit the `ports:` section of any compose file:
+
+```yaml
+# In any docker-compose.*.yml under ports:
+ports:
+  - "127.0.0.1:8020:8000"   # was: "8020:8000"
+```
+
+Alternatively, pass `--host 127.0.0.1` on the llama.cpp command line, or edit the compose locally. The change survives `switch.sh` restarts as long as you edit the file rather than relying on an env variable.

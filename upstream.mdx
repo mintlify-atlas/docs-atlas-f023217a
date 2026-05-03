@@ -1,0 +1,122 @@
+---
+title: "Upstream issue and PR tracker"
+description: "Every upstream vLLM, Genesis, llama.cpp, and flash-attention issue that affects the club-3090 stack — status, impact, and local workarounds."
+---
+
+club-3090 depends on a number of upstream patches, issues, and PRs across vLLM, Genesis, llama.cpp, and related libraries. This page is the single source of truth for that dependency map — what each issue affects, its current status, and what workaround (if any) ships in the repo today.
+
+When an upstream issue closes or a PR merges, the corresponding workaround (monkey-patch, volume-mounted fork, env var) can be dropped. Check this page before filing new upstream issues to avoid duplicates.
+
+## Status key
+
+| Symbol | Meaning |
+|---|---|
+| 🟢 | Landed — merged + propagated to our pinned versions |
+| 🔵 | Merged upstream, awaiting pin bump |
+| 🟡 | Open / in review |
+| 🟠 | Open / blocked or stalled |
+| 🔴 | Open, no PR yet |
+| ⚫ | Workaround locally, upstream not pursuing |
+| ✅ | Resolved — kept for historical context |
+| ❌ | Closed without fix |
+
+---
+
+## vLLM (`vllm-project/vllm`)
+
+| Issue / PR | Status | Impact | Workaround |
+|---|---|---|---|
+| [#40361](https://github.com/vllm-project/vllm/pull/40361) — Marlin pad-sub-tile-n | 🟡 Open, mergeable | All 4 dual-card composes mount a patched fork from `/opt/ai/vllm-src/` | Volume-mount; drops when merged |
+| [#40807](https://github.com/vllm-project/vllm/issues/40807) — `.tolist()` cudagraph crash | ⚫ Local workaround | Single-card TQ3 + spec-decode blocked without it | `patch_tolist_cudagraph.py` in `setup.sh` |
+| [#40849](https://github.com/vllm-project/vllm/pull/40849) — MTP draft online-quant | 🟡 Open / Genesis backport | Closes Cliff 1 on FP8+MTP (`tools-text.yml`) | Genesis PN8 |
+| [#40914](https://github.com/vllm-project/vllm/pull/40914) — K+1 verify routing | 🟡 Open | Recovers ~22 TPS narrative regression on TQ3+spec-decode | Wait for merge |
+| [#40334](https://github.com/vllm-project/vllm/pull/40334) — DFlash dtype mismatch | 🟡 Open | `dual-dflash*.yml` need `--dtype bfloat16` | Flag set in composes |
+| [#39931](https://github.com/vllm-project/vllm/issues/39931) — DeltaNet rollback | 🔴 Open, architectural | Blocks EAGLE/DFlash spec-decode on Qwen3-Next across all engines | Use MTP until resolved |
+| [#35975](https://github.com/vllm-project/vllm/pull/35975) — Skip `inputs_embeds` GPU buffer ⭐ | 🟡 Open / **local backport active** | Frees ~444 MiB; critical for Cliff 2 closure at 60K on single-card | `patch_inputs_embeds_optional.py` on `long-text.yml` and `long-text-no-mtp.yml` |
+| [#41142](https://github.com/vllm-project/vllm/pull/41142) — streaming tool-call IndexError | 🟡 Open / Genesis backport | Streaming tool-call crash on Hermes-style templates | Genesis PN11 |
+| [#39598](https://github.com/vllm-project/vllm/pull/39598) — Qwen3coder MTP streaming | 🟡 Open / Genesis backport | Empty `tool_calls[]` when MTP bundles last param + close tag | Genesis P64 (default-on in composes) |
+| [#40880](https://github.com/vllm-project/vllm/issues/40880) — MTP × TQ × cudagraph | ✅ Closed (P65 fix) | Was the root cause of speculative decode crashes on TQ3 | Genesis P65 auto-on |
+| [#25543](https://github.com/vllm-project/vllm/pull/25543) — Remove `max_seq_len_to_capture` | ✅ Merged | The `--max-seq-len-to-capture` flag **does not exist in V1** — don't recommend it | n/a |
+
+<Note>
+  [#35975](https://github.com/vllm-project/vllm/pull/35975) is the most impactful open PR for single-card users — it's what closes Cliff 2 at the 60K boundary. Drop `patch_inputs_embeds_optional.py` once it merges and propagates to the pinned nightly.
+</Note>
+
+---
+
+## Genesis (`Sandermage/genesis-vllm-patches`)
+
+Genesis is Sandermage's runtime monkey-patch tree for Qwen3-Next on vLLM. club-3090 pins it at commit `2db18df` (v7.69 dev tip). These are the Genesis issues filed from or relevant to this stack.
+
+| Issue / PR | Status | Impact | Workaround |
+|---|---|---|---|
+| [#9](https://github.com/Sandermage/genesis-vllm-patches/issues/9) — P68/P69 threshold breaks IDE agents | 🟠 Roadmap (v7.65 raised to 32K) | P68 rewrites `tool_choice: auto → required`; P69 injects "must use tool" reminder — fired on every IDE agent context at 8K default | P68/P69 commented out in shipped composes |
+| [#14](https://github.com/Sandermage/genesis-vllm-patches/issues/14) — P38 silently no-ops on TQ path | ✅ Closed via P38B in v7.65 | Cliff 1 continuation-prefill hook missing on TQ3 path | Genesis P38B default-on |
+| [#15](https://github.com/Sandermage/genesis-vllm-patches/issues/15) — FA varlen workspace cliff | ✅ Closed via P15B in v7.65 | FA2 varlen workspace OOM on prefill | Genesis P15B default-on |
+| [#16](https://github.com/Sandermage/genesis-vllm-patches/issues/16) — PN25 worker-spawn registration | 🟡 Open | `torch.library` construction inside dynamo trace fails on TP=1 | Local `patch_pn25_genesis_register_fix.py` |
+| [#17](https://github.com/Sandermage/genesis-vllm-patches/issues/17) — DS conv state spec-decode crash | 🟡 Sander's PN30 has layout bug | Corrupt DS row strides → downstream CUDA assert | Replaced by PN30 part3 in v7.69 |
+| [#18](https://github.com/Sandermage/genesis-vllm-patches/issues/18) — P103 single-seq bypass | 🟡 Open / v7.70 proposal | P103 gate bypasses chunked-prefill for single-sequence case | Real Cliff 2 closure comes from vllm#35975 backport |
+| PN32 v1 chunked at wrong level | ✅ Closed in v7.69 (PN32 v2) | PN32 v1 didn't thread recurrent state between chunks | Fixed in v7.69 |
+| P103 `setattr` lost on `exec vllm serve` | ✅ Closed in v7.69 | Worker spawn replaces process image | v7.69 self-install hook appended to chunk.py |
+
+---
+
+## FlashAttention 2 (`Dao-AILab/flash-attention`)
+
+| Issue / PR | Status | Impact | Workaround |
+|---|---|---|---|
+| [#1011](https://github.com/Dao-AILab/flash-attention/issues/1011) — Variable memory allocation with varlen kernels | 🔴 Open since 2024 | **Cliff 1 root cause.** `softmax_lse` allocated by `max_seqlen`, not actual prompt length — fires harder at higher `max-model-len` | Genesis PN17 clamp; stay at ≤48K or use `tools-text.yml` |
+
+---
+
+## flash-linear-attention (`fla-org/flash-linear-attention`)
+
+| Issue / PR | Status | Impact | Workaround |
+|---|---|---|---|
+| Cliff 2 — DeltaNet GDN forward OOM | 🔴 Open, no upstream issue filed | `chunk_gated_delta_rule_fwd` allocates intermediate buffers proportional to `seq_len`. Single-card wall at 60K. Cleared on TP=2 (237K verified). | Single-card: `llamacpp/default` for >60K. Dual: `dual.yml` clears at 262K. |
+
+---
+
+## llama.cpp (`ggml-org/llama.cpp`)
+
+| Issue / PR | Status | Impact | Workaround |
+|---|---|---|---|
+| [PR #21089](https://github.com/ggerganov/llama.cpp/pull/21089) — TurboQuant KV mainline | 🟡 Open (CPU first) | When CUDA lands, `turbo3` becomes first-class on llama.cpp | Tom's fork for now |
+| Q3_K_XL TPS regression (28.5 → 21 TPS) | 🔴 Suspected, no issue filed | Between commits `9ab47e7d8` and `0d0764dfd`, TPS dropped on same hardware | None — on slower commit |
+
+---
+
+## SGLang (`sgl-project/sglang`)
+
+| Issue / PR | Status | Impact | Workaround |
+|---|---|---|---|
+| Marlin pad-sub-tile-n (same as vllm#40361) | 🔴 Not filed | Blocks Lorbus INT4 on SGLang entirely | Use vLLM with patched fork |
+| DeltaNet KV rollback | 🔴 Same as vllm#39931 | Blocks EAGLE on Qwen3-Next in SGLang | None |
+
+---
+
+## Luce DFlash watch list (`Luce-Org/lucebox-hub`)
+
+<Note>
+  This section tracks the **`Luce-Org/lucebox-hub`** llama.cpp fork for single-card use — not yet a shipping option. Our **`dual-dflash.yml`** and **`dual-dflash-noviz.yml`** (vLLM TP=2) ARE shipping. Both consume the same `z-lab/Qwen3.6-27B-DFlash` draft model.
+</Note>
+
+| Issue | Status | Impact |
+|---|---|---|
+| z-lab draft model still under training | 🟡 Snapshot 2026-04-26 | Narrative AL ~3.7 until training completes; code AL ~7.0 already strong |
+| Build fragility on `dflash` main HEAD | 🔴 Reproducible | Fresh clone fails: `ggml_turbo_wht` / `GGML_TYPE_TQ3_0` undefined until `git submodule update --init` |
+| Daemon-mode "empty prompt" regression | 🔴 Reproducible | After streaming requests, subsequent requests return 0 tokens; requires server restart |
+| Greedy only — `temperature`/`top_p` ignored | 🟡 Documented limitation | Real downside for creative writing; use vLLM when sampling matters |
+
+**Re-test trigger:** z-lab tags the Qwen3.6-27B-DFlash draft as training-complete, OR lucebox-hub ships a tagged release with the daemon-mode bug fixed.
+
+---
+
+## Filing conventions
+
+When you find a new upstream issue relevant to this stack:
+
+1. Add a row to the appropriate section with link, status, one-line impact, and workaround
+2. Cross-link from any compose comment, patch file, or doc that depends on the workaround back to this page
+3. Update the row when status changes — don't delete historical rows
+4. Bump the relevant pin (Genesis commit, vLLM nightly, llama.cpp commit) when an upstream fix lands

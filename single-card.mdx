@@ -1,0 +1,143 @@
+---
+title: 'Single RTX 3090 deployment guide (1× 24 GB)'
+description: 'Pick the right vLLM or llama.cpp config for your workload on one RTX 3090, with VRAM budget breakdowns, Cliff 2 status, and quick-start commands.'
+---
+
+A single RTX 3090 gives you 24 GB of VRAM and enough headroom to run Qwen3.6-27B at production-grade TPS for most chat, RAG, and IDE-agent workloads. Five compose variants are shipped and tested — ranging from a 145K-context vision config to a bulletproof llama.cpp fallback at 262K. This page walks you through choosing the right one, understanding the VRAM budget, and getting to a running endpoint in minutes.
+
+## Pick by workload
+
+Five recommended options on Genesis v7.69 + vllm#35975 backport (2026-05-02 PM):
+
+| Workload | Compose | Max ctx | Narr / Code TPS | VRAM (24 GB card) |
+|---|---|---|---|---|
+| Long ctx + vision (chat, agents, image input) | `long-vision.yml` | **145K** | 50 / 66 | ~23.0 GB (mem-util 0.95) |
+| Long ctx, text-only — Balanced MTP (RAG, codebase, IDE agents) | `long-text.yml` | **180K** | 50 / 67 | ~22.3 GB (mem-util 0.93) |
+| Long ctx, text-only — Max-context (long single-shot RAG / codebase analysis) | `long-text-no-mtp.yml` | **200K** | TBD (no MTP) | ~21.0 GB (mem-util 0.95) |
+| Bounded thinking (coding agents, structured CoT, cost-bounded thinking) | `bounded-thinking.yml` | **180K** | 50 / 66 | ~21.7 GB (mem-util 0.95) |
+| Bulletproof, no cliffs (production service, unpredictable inputs) | `llamacpp/default` | **262K** | 21 / 21 | ~20 GB |
+
+<Note>
+  **`long-text.yml` is the recommended default** for steady-state IDE-agent and chat workloads. It runs at 180K + 0.93 mem-util with MTP K=3, delivers 50 narr / 67 code TPS, and passes 60K single-prompt cleanly (HTTP 200, AL=4.00, 623s wall).
+</Note>
+
+## Cliff 2 status — DeltaNet GDN single-prompt OOM
+
+<Warning>
+  **Cliff 2 is closed at 60K single-prompt as of v7.69 (2026-05-02 PM).** Prompts larger than 60K still hit the 24 GB hardware-physical wall on single-card vLLM. For those, use `dual-turbo.yml` (TP=2 splits GDN state across cards, verified at 237K) or `llamacpp/default` (262K, different engine with no cliff).
+
+  **What was Cliff 2:** vLLM single-card variants crashed on single prompts >~50–60K tokens due to the DeltaNet GDN forward pass allocating an intermediate state tensor `h` shaped `(B, NT, H, V, K)` — sized by actual sequence length, not a cap. At 60K tokens across 48 GDN layers, this allocation exceeds available VRAM on a 24 GB card.
+
+  **The fix (v7.69 + vllm#35975 backport):** Genesis v7.69 ships PN32 v2 (chunked `_forward_core` with threaded `last_recurrent_state`) and P103 (self-install hook that survives `exec vllm serve` worker spawn). Combined with a local backport of vllm#35975 — which skips the `inputs_embeds` GPU buffer for text-only models and frees ~444 MiB at boot — mem-util tuning to 0.93 closes the 60K cliff cleanly. 90K still hits the hardware wall. A fresh `bash scripts/setup.sh qwen3.6-27b` picks up all fixes automatically.
+</Warning>
+
+## VRAM budget
+
+On a single 24 GB card the VRAM splits roughly as follows:
+
+- **Model weights** consume ~14 GB (AutoRound INT4 / GGUF Q3_K_XL) — about half the card.
+- **KV cache** is the next largest line. Its size depends on `--kv-cache-dtype` × context length. fp8 ≈ 1 byte/token/(layer×head); TQ3 ≈ 0.4 bytes/token/(layer×head); fp16 ≈ 2 bytes/token/(layer×head).
+- **Vision tower** (mmproj) adds ~0.5–1.0 GB when enabled, which is why `long-vision.yml` runs a shorter context ceiling than `long-text.yml`.
+- **Activations + cudagraph pools** is what's left. The v7.69 + vllm#35975 combination freed ~444 MiB of boot-time residency and settled the following as stable operating points: 180K + 0.93 (`long-text`, Balanced MTP), 200K + 0.95 (`long-text-no-mtp`, Max-context), 180K + 0.95 (`bounded-thinking`), 145K + 0.95 (`long-vision`).
+
+**VRAM peak vs idle:** `nvidia-smi` at boot shows weights + KV pool reservation only. Peak adds activation buffers during prefill — typically +500–1500 MiB. If `nvidia-smi` shows 23.5/24 GB at idle, you have ~500 MiB for prefill activations. Drop mem-util by 0.03 if you need more headroom.
+
+## Config details
+
+<AccordionGroup>
+  <Accordion title="long-vision.yml — 145K + vision">
+    **Workload:** chat with images, vision-aware coding agents, multimodal RAG. Anything where users paste screenshots.
+
+    145K + vision tower + TQ3 KV + DS layout + Genesis MTP n=3 + full v7.69 patch stack (PN12 + PN17 + PN25 + PN30 + PN26b + P38B + P15B + PN33 + PN32 GDN chunked-prefill) at mem-util 0.95. All 7/7 `verify-stress.sh` probes pass on text-only paths post-v7.69. The vision tower's persistent ~1 GB tightens the single-prompt envelope vs `long-text.yml`. Code 66 / narr 50 TPS (n=5, CV 2–4%), AL 3.40–3.56.
+  </Accordion>
+
+  <Accordion title="long-text.yml — 180K, Balanced MTP (recommended default)">
+    **Workload:** RAG ingest, codebase analysis, book/document Q&A, IDE coding agents (Cline / OpenCode / Roo / Claude Code / Cursor), long conversations.
+
+    180K + no vision + TQ3 KV + DS layout + MTP K=3 + v7.69 patch stack + local vllm#35975 backport at mem-util 0.93. **60K single-prompt PASS at 623s wall** (HTTP 200, recall correct, AL=4.00). Code 67 / narr 50 TPS (n=5, CV 2.6%), AL 3.34–3.51. IDE-agent prompts and big single prompts up to 60K both work cleanly.
+  </Accordion>
+
+  <Accordion title="long-text-no-mtp.yml — 200K, Max-context">
+    **Workload:** one-shot prompts >50K where you can wait, don't need MTP, and want the maximum KV pool capacity.
+
+    200K + no vision + TQ3 KV + DS layout + MTP **off** + v7.69 patch stack + vllm#35975 backport at mem-util 0.95. **60K single-prompt PASS at 537s wall** (HTTP 200, recall correct). Decode is slower without spec-decode (~33 narr / ~40 code TPS estimated; canonical bench pending). Use only when steady-state TPS isn't the priority and you need the extra KV headroom.
+  </Accordion>
+
+  <Accordion title="bounded-thinking.yml — 180K, structured CoT">
+    **Workload:** coding agents, structured chain-of-thought, cost-bounded thinking. See STRUCTURED_COT.md for the full rationale.
+
+    180K + no vision + TQ3 KV + DS layout + Genesis MTP n=3 + v7.69 patch stack at mem-util 0.95. Code 66 / narr 50 TPS (n=5), AL 3.34–3.51. Parity with `long-text.yml` on TPS; designed for bounded-thinking agent flows where `max_tokens` on the thinking budget matters. See [Structured CoT](/models/structured-cot) for benchmarks and configuration.
+  </Accordion>
+
+  <Accordion title="llamacpp/default — 262K, bulletproof">
+    **Workload:** production service for unpredictable users. Inputs that might be 5K or 200K. Tool returns of unknown size. Anywhere "predictable behavior" beats "peak TPS."
+
+    Q3_K_XL (Unsloth dynamic) + q4_0 KV at 262K + vision (mmproj). Different attention library entirely (ggml-cuda, not FA2) — no Cliff 1 mechanism, no Cliff 2 mechanism. The trade is ~21 TPS (~2.5× slower than vLLM). Quant validated by Benjamin Marie's Kaitchup eval. Switch via `bash scripts/switch.sh llamacpp/default`.
+  </Accordion>
+</AccordionGroup>
+
+## Quick start
+
+<Steps>
+  <Step title="Run setup">
+    Downloads the model, clones Genesis, and applies all boot-time patches. Takes ~20 minutes on a cold cache.
+
+    ```bash
+    bash scripts/setup.sh qwen3.6-27b
+    ```
+  </Step>
+
+  <Step title="Boot via wizard or direct variant">
+    The wizard asks you engine + workload and picks the right compose. To skip it, pass `--variant` directly.
+
+    ```bash
+    # Interactive wizard
+    bash scripts/launch.sh
+
+    # Or launch a specific variant
+    bash scripts/launch.sh --variant vllm/long-text       # default recommendation
+    bash scripts/launch.sh --variant vllm/long-vision     # with image input
+    bash scripts/launch.sh --variant llamacpp/default     # bulletproof fallback
+    ```
+  </Step>
+
+  <Step title="Run a sanity check">
+    ```bash
+    curl -sf http://localhost:8020/v1/chat/completions \
+      -H "Content-Type: application/json" \
+      -d '{"model":"qwen3.6-27b-autoround","messages":[{"role":"user","content":"Capital of France?"}],"max_tokens":200}'
+    ```
+  </Step>
+
+  <Step title="Switch variants later">
+    No need to re-run setup. Switch to any variant with a single command.
+
+    ```bash
+    bash scripts/switch.sh vllm/long-vision     # switch to vision config
+    bash scripts/switch.sh llamacpp/default     # switch to llama.cpp
+    bash scripts/switch.sh --list               # show all available variants
+    ```
+  </Step>
+</Steps>
+
+## What single-card can't do
+
+| Want | Why not on 1× | What you'd need |
+|---|---|---|
+| 4 concurrent streams at 262K + vision | KV pool too small for 4 × full context | TP=2 — see [dual-card](/dual-card) |
+| Peak code TPS >100 on quicksort prompts | DFlash N=5 needs head_size=256 + non-causal — vLLM head-dim split | TP=2 + DFlash |
+| Single-prompt >60K tokens on vLLM | Cliff 2 (DeltaNet GDN forward), hardware wall at 24 GB | TP=2 OR llama.cpp 262K |
+
+## Common pitfalls
+
+### Tool-call extraction flags
+
+vLLM ships `--enable-auto-tool-choice` off by default. All club-3090 composes set `--tool-call-parser qwen3_coder` and `--enable-auto-tool-choice`. If you roll your own compose, both flags are required or tool calls will silently fail.
+
+### VRAM peak vs idle
+
+`nvidia-smi` at boot reflects weights + KV pool reservation only. During prefill, activation buffers add typically +500–1500 MiB on top of the idle reading. If you see 23.5/24 GB idle, you have ~500 MiB of headroom for prefill — tighter than it looks. Drop `--gpu-memory-utilization` by 0.03 if you hit unexpected OOMs on long prompts.
+
+### Cliff 1 (closed)
+
+The FA2 `softmax_lse` padded-by-max-seqlen OOM and the inductor compile-path FFN intermediate buffer leak (Cliff 1 mech B) are both closed as of v7.69 via Genesis PN12 + PN17 + PN25 + PN30. No user action needed — `bash scripts/setup.sh qwen3.6-27b` picks up all fixes.

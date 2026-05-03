@@ -1,0 +1,85 @@
+{
+  "projectType": "ai-ml",
+  "projectName": "club-3090",
+  "projectDescription": "Community recipes for serving modern LLMs locally on RTX 3090 GPUs using vLLM, llama.cpp, and SGLang with validated Docker Compose configs, Genesis patches, and benchmarked configs for 1× and 2× cards.",
+  "theme": "aspen",
+  "primaryColor": "#f8c61e",
+  "lightColor": "#fbf9ec",
+  "darkColor": "#4e412f",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "hardware"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "single-card",
+              "dual-card",
+              "comparisons"
+            ]
+          },
+          {
+            "group": "Engines",
+            "pages": [
+              "engines/overview",
+              "engines/vllm",
+              "engines/llama-cpp",
+              "engines/sglang"
+            ]
+          },
+          {
+            "group": "Model Reference",
+            "pages": [
+              "models/qwen3-27b",
+              "models/internals",
+              "models/structured-cot"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "scripts",
+              "client-examples",
+              "troubleshooting",
+              "glossary",
+              "upstream"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Validated Docker Compose configs for vLLM and llama.cpp on 1× and 2× RTX 3090s",
+    "OpenAI-compatible API endpoint at localhost:8020",
+    "Genesis patch tree integration for Qwen3-Next bugs (MTP spec-decode, TurboQuant, prefill cliffs)",
+    "Multi-engine support: vLLM (full features), llama.cpp (262K context, max robustness), SGLang (watch list)",
+    "Interactive launch wizard with automatic verification (verify-full.sh, verify-stress.sh)",
+    "Benchmarked configs: up to 127 TPS code on dual-card, full 262K context on single-card llama.cpp",
+    "Speculative decoding via MTP n=3 (vLLM) and DFlash N=5 (dual-card code workloads)",
+    "Canonical bench protocol with cross-rig community data collection"
+  ],
+  "publicApiSurface": [
+    "bash scripts/setup.sh <model>",
+    "bash scripts/launch.sh [--variant <engine>/<name>]",
+    "bash scripts/switch.sh <variant>",
+    "bash scripts/switch.sh --list",
+    "bash scripts/verify.sh",
+    "bash scripts/verify-full.sh",
+    "bash scripts/verify-stress.sh",
+    "bash scripts/bench.sh",
+    "bash scripts/health.sh",
+    "bash scripts/report.sh [--bench]",
+    "GET http://localhost:8020/v1/chat/completions (OpenAI-compatible)",
+    "GET http://localhost:8010/v1/chat/completions (dual-card endpoint)"
+  ]
+}

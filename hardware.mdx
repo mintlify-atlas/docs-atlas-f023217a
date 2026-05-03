@@ -1,0 +1,109 @@
+---
+title: "Hardware requirements: GPUs, drivers, and disk"
+description: "Driver, Docker, disk, and GPU requirements. Notes on Ampere/Ada compatibility, NVLink, power caps, VRAM ceilings, and unsupported platforms."
+---
+
+This page covers what the club-3090 stack assumes about your hardware. The requirements apply regardless of which model or engine you run. If you're evaluating whether your rig qualifies — or wondering whether a 4090, A6000, or modded 3080 will work — this is the right place to start.
+
+## Required
+
+| Requirement | Detail |
+|---|---|
+| **GPU** | 1× or 2× NVIDIA RTX 3090 (24 GB, Ampere SM 8.6). See "Other Ampere/Ada cards" below for alternatives. |
+| **PCIe slot** | Gen 4 recommended. Gen 3 works but allreduce on dual-card is slower — mild impact on multi-tenant, minimal on single-stream. |
+| **NVIDIA driver** | 580.x or newer. Required for the CUDA 13 runtime in vLLM nightly. Check with `nvidia-smi`. |
+| **OS** | Linux (Ubuntu 22.04+ tested). vLLM is Linux + CUDA only. llama.cpp works on macOS and Windows but these recipes assume Linux paths. |
+| **Docker + NVIDIA Container Toolkit** | Required for vLLM. llama.cpp runs without Docker. |
+| **Free disk** | ~30 GB per model. See "Disk" section for a full breakdown. |
+
+## Other Ampere/Ada cards
+
+The recipes target the RTX 3090 specifically but should work on other Ampere and Ada Lovelace cards with enough VRAM:
+
+| Card | VRAM | Compute capability | Notes |
+|---|---|---|---|
+| RTX 3090 | 24 GB | sm_86 | **Tested. Default target.** |
+| RTX 3090 Ti | 24 GB | sm_86 | Should work; same VRAM as 3090, slightly higher TPS expected. |
+| RTX 3080 (modded 20 GB) | 20 GB/card | sm_86 | **Tested (2026-05-02, [@troymroberts](https://github.com/troymroberts), [#25](https://github.com/noonghunna/club-3090/discussions/25)).** Use `dual.yml` with `gpu-memory-utilization=0.82` (vs 0.95 on 24 GB). Boots at full 262K target. verify-full 10/10 pass; bench 49 TPS single-stream, 210 TPS aggregate at n=8. |
+| RTX 4090 | 24 GB | sm_89 | Should work; ~30% faster decode (newer SMs), same memory characteristics. |
+| RTX 5090 | 32 GB | sm_120 | Untested; extra VRAM relaxes the prefill cliffs but kernel paths may differ. |
+| RTX A5000 | 24 GB | sm_86 | Identical SM and VRAM to 3090. Should run identically. Production class for the Genesis patch tree. |
+| RTX A6000 | 48 GB | sm_86 | Should work; double VRAM means you can skip the cliff workarounds. |
+| H100 SXM | 80 GB | sm_90 | Different target — flash-attn 3 paths available. Not what these recipes are designed for. |
+
+<Warning>
+  Cards with less than 20 GB VRAM won't fit a 27B-class model in INT4. The weights alone are ~18 GB; KV pool and activation buffers push past 24 GB even with aggressive quantization on smaller cards. This means RTX 3060, 3070, stock 3080 (10 GB), and 3080 Ti (12 GB) are out. **Modded 20 GB 3080s do work** — see the table row above.
+</Warning>
+
+### Note for 20 GB cards (modded 3080)
+
+On 20 GB cards, cudagraph-profiling overhead takes a meaningful slice of available VRAM. Drop `--gpu-memory-utilization` to **0.82** (vs the shipped 0.95 for 24 GB cards). vLLM nightly reports the effective KV size in the boot log — tune to keep activation headroom for the ~15K tool-prefill peak (verify-full check 8).
+
+## NVLink
+
+**NVLink is not required.** The stack is explicitly designed for PCIe-only consumer setups.
+
+RTX 3090s have an NVLink connector, but a bridge must be physically installed — most consumer setups don't have one. The shipped compose files set `NCCL_P2P_DISABLE=1` and avoid NVLink-dependent allreduce paths so they work correctly over PCIe.
+
+If you do have NVLink installed and working, single-stream TPS on dual-card will be roughly 1.6–1.8× single-card (vs ~1.05× over PCIe). Concurrent throughput scales similarly. It's not a requirement; the stack doesn't need it.
+
+## Power
+
+The production target is **230W per card** — quiet, cool, and stable.
+
+<Tip>
+  Set the power limit with `nvidia-smi`:
+
+  ```bash
+  sudo nvidia-smi -pl 230 -i 0    # production default — quiet and stable
+  sudo nvidia-smi -pl 330 -i 0    # ~+10% mean TPS during heavy sessions
+  ```
+
+  Past 330W you hit diminishing returns — SM clocks saturate near 1.9 GHz on 3090s.
+
+  For dual-card at 230W each: combined draw is ~460W. Most 850W+ ATX PSUs handle this comfortably. If you push both cards to 330W, peak draw under heavy load is ~660W — verify your PSU has at least 850W on a single rail.
+</Tip>
+
+## VRAM ceilings (the cliffs)
+
+These shapes apply across hybrid-attention models in the Qwen3-Next family and similar architectures:
+
+**Single 3090 (24 GB)**
+
+- **Cliff 1** (~25K-token tool prefills, FFN intermediate buffer): closed across all shipped variants since 2026-04-30.
+- **Cliff 2** (~50–60K single prompts, DeltaNet GDN forward): closed at 60K as of 2026-05-02 via Genesis v7.69 plus a local backport of vllm#35975. Both `long-text.yml` (180K + MTP K=3) and `long-text-no-mtp.yml` (200K + no MTP) top out at the 60K hardware-physical wall on a 24 GB single card.
+
+**Dual 3090 (48 GB combined)**
+
+TP=2 splits activation memory across cards. The prefill cliffs are not active failure modes on dual-card.
+
+For VRAM allocation diagrams, see the [single-card](/single-card) and [dual-card](/dual-card) pages.
+
+<Info>
+  Full root-cause analysis and fix history for both cliffs is in `docs/CLIFFS.md` in the repo.
+</Info>
+
+## Disk
+
+| Component | Size |
+|---|---|
+| Model weights (per model) | ~20 GB |
+| Docker image (vLLM nightly) | ~9 GB |
+| Patched vLLM source clone (dual-card only) | ~2 GB at `/opt/ai/vllm-src/` |
+| llama.cpp binary | ~50 MB |
+| Download temp files + buffer | ~5 GB |
+
+Plan ~30 GB free per model for a comfortable first install. If you run multiple models, budget ~20 GB per additional model (weights only — Docker layers are shared).
+
+## Unsupported platforms
+
+<Warning>
+  The following platforms are not supported by these recipes:
+
+  - **macOS / Windows native** — Linux only (vLLM constraint). WSL2 may work but is untested.
+  - **AMD GPUs** — vLLM has experimental ROCm support but has not been validated here. llama.cpp works on AMD via HIPBLAS.
+  - **Apple Silicon** — llama.cpp via Metal works for the model weights, but these recipes are Linux-x86-64 path-specific.
+  - **Intel GPUs** — llama.cpp via SYCL/oneAPI has upstream support; not tested here.
+
+  If you're on non-NVIDIA hardware, the llama.cpp engine docs (`docs/engines/LLAMA_CPP.md` in the repo) are your starting point.
+</Warning>

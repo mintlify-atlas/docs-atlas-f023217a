@@ -1,0 +1,161 @@
+---
+title: 'Self-host vs cloud and alternative tool comparisons'
+description: 'Break-even math and honest trade-offs between club-3090, Ollama, LM Studio, raw llama.cpp, and cloud APIs — when each option wins at your token volume.'
+---
+
+This page is an honest read on when club-3090 is the right answer — and when it isn't. There's a real bias toward this stack because it's what we built and tested, but the trade-offs below are called straight: some workloads belong on cloud, some belong on Ollama, and some genuinely benefit from the full serving stack this repo provides.
+
+## vs Ollama
+
+Ollama is a great place to start. club-3090 doesn't replace it — it serves a different need.
+
+| | Ollama | club-3090 |
+|---|---|---|
+| Setup time | ~2 min (one binary install) | ~5–10 min (Docker pull + model download) |
+| Model registry | Curated `ollama pull` registry | Direct from Hugging Face (Unsloth UD-Q3_K_XL exact build) |
+| Engine | llama.cpp under a thin wrapper | vLLM **and** llama.cpp, picked per workload |
+| Configurability | Limited — can't expose `--cache-type-k q4_0`, `--mmproj`, `--spec-type ngram-mod`, `--parallel`, custom KV quants | Full engine flag access via Docker Compose |
+| Reproducibility | Model versions move with Ollama's registry | Pinned image SHA + Genesis commit + GGUF SHA |
+| GUI / system integration | System tray, desktop app | None — CLI / Docker / OpenAI-compat API only |
+| Tool calling on Qwen3.6-27B | Works (Ollama parses `<tool_call>` blocks) | Works (vLLM `--tool-call-parser qwen3_coder`, llama.cpp `--jinja`) |
+
+**Pick Ollama if:** you want chat-only use, a system-tray GUI, you don't care which exact GGUF quant runs, or you're switching between many models often.
+
+**Pick club-3090 if:** you want a tested config that another club-3090 user can reproduce exactly, you need vLLM features (MTP n=3, Marlin pad fork, AutoRound INT4, Genesis patches), or you've measured that Ollama's defaults aren't fast enough on your hardware.
+
+<Tip>
+  If you're new to local LLMs and "does this run?" is the question, start with Ollama. Come back here when you hit a configuration limit.
+</Tip>
+
+## vs LM Studio
+
+LM Studio is a desktop app with a GUI — different audience entirely.
+
+| | LM Studio | club-3090 |
+|---|---|---|
+| UX | GUI (model selection, chat history, settings panels) | CLI / Docker Compose |
+| Backend | llama.cpp | vLLM and llama.cpp |
+| Headless deployment | Not really — desktop app expects a UI | Designed for it (homelab racks, dev backends) |
+| Bench reproducibility | Hard — version + setting state lives in app config | Easy — pinned everything |
+| Quant control | Dropdown of common quants | Exact Unsloth UD-Q3_K_XL with q4_0 KV |
+| Multi-engine | No | Yes |
+
+**Pick LM Studio if:** you want a GUI, you're doing exploratory chat with different models, and you don't need pinned reproducibility.
+
+**Pick club-3090 if:** you're embedding the model into a service, you need bench numbers another rig can match, or you want vLLM's higher TPS ceiling.
+
+## vs raw llama.cpp (build from source)
+
+The same engine as our llama.cpp compose, just without the Docker wrapper.
+
+| | Raw llama.cpp build | club-3090 llama.cpp compose |
+|---|---|---|
+| Engine binary | You build (`cmake -DGGML_CUDA=ON`) | `ghcr.io/ggml-org/llama.cpp:server-cuda` (multi-arch, rebuilds on master push) |
+| Toolchain dependency | CUDA toolkit, gcc, cmake, etc. on host | Docker only |
+| Version drift | You `git pull` and rebuild when you want | Image re-pulled when you re-up |
+| Model file location | Wherever you download | `models-cache/` by default, override via `MODEL_DIR` |
+| Flags | Full control | Full control (Compose forwards every llama-server flag) |
+| Vision setup | Manual mmproj path | mmproj wired into Compose |
+| Recipe sharing | "Here are my exact flags" → comment with config | `bash scripts/switch.sh llamacpp/default` |
+
+**Pick raw llama.cpp if:** you're already a llama.cpp committer, you need a specific PR branch, you don't trust Docker, or your platform isn't supported by the official image.
+
+**Pick the club-3090 compose if:** you want a one-shot tested config without the build chain. The compose is a thin layer — every flag is documented in the YAML header, and you can drop the wrapper any time you want.
+
+## vs cloud APIs (Together, Fireworks, Anthropic)
+
+This is the comparison most users actually care about. The numbers below are from 2026-04 — verify current pricing before quoting them.
+
+### Pricing landscape
+
+| Service | Model | Input ($/M tokens) | Output ($/M tokens) | Notes |
+|---|---|---|---|---|
+| Together AI | Qwen3-Next-class hosted | ~$0.20 | ~$0.60 | Exact Qwen3.6-27B availability varies |
+| Fireworks AI | Qwen / DeepSeek / similar | ~$0.20 | ~$0.80 | Q-LoRA serving, latency-optimized |
+| Anthropic | Claude Haiku 4.5 | ~$1.00 | ~$5.00 | Larger / smarter model, not apples-to-apples |
+| Anthropic | Claude Sonnet 4.6 | ~$3.00 | ~$15.00 | Reference for "what cloud-frontier costs" |
+| **club-3090 (you host)** | **Qwen3.6-27B** | **$0 marginal** | **$0 marginal** | Hardware + power amortized |
+
+### Self-host break-even math
+
+A 2× RTX 3090 rig has roughly the following operating cost profile:
+
+```
+Hardware:    ~$1,500 / card secondhand × 2  = $3,000
+Plus:        case + PSU + motherboard + RAM  = ~$1,000
+Total capex: ~$4,000
+
+Power:       ~500 W × 24h × 30 days          = 360 kWh / month
+             × $0.15 / kWh                    = ~$54 / month
+
+5-year amortization (typical depreciation horizon):
+             $4,000 / 60 months               = $67 / month hardware
+             + $54 power
+             = ~$120 / month total operating cost
+```
+
+At a blended cloud rate of ~$0.50 / M tokens (Qwen-class, mixed input + output), $120 per month is equivalent to **240 M tokens per month** of cloud spend:
+
+```
+240 M tokens / 30 days  = 8 M tokens / day
+                        = ~333K tokens / hour
+                        = ~93 tokens / second sustained
+```
+
+**Crossover:** if you consistently drive ~100 TPS of sustained generation, self-host pays back by month 60. If you're driving 10 TPS, cloud is cheaper (~$12 / month vs $120).
+
+### When self-host wins (beyond cost)
+
+Cost isn't always the question. Reasons to self-host even when cloud is cheaper at your volume:
+
+<CardGroup cols={2}>
+  <Card title="Latency floor" icon="gauge">
+    ~120 ms measured TTFT vs cloud's ~300–800 ms typical (network + queue). Meaningful for tight IDE-agent flows.
+  </Card>
+  <Card title="No rate limits" icon="infinity">
+    vLLM dual-card serves 4 concurrent streams indefinitely. Cloud APIs throttle at ~10–100 RPM on most plans.
+  </Card>
+  <Card title="Data residency" icon="lock">
+    Health, legal, and financial workloads where data can't leave your network.
+  </Card>
+  <Card title="Customization" icon="sliders">
+    Run with Genesis patches, your own LoRA, your own KV-quant choice. Cloud APIs don't expose these.
+  </Card>
+  <Card title="Predictable cost" icon="dollar-sign">
+    $120 / month flat vs token-metered surprises during a large batch run.
+  </Card>
+  <Card title="Offline / disconnected" icon="wifi-slash">
+    Demos behind a firewall, edge deployments, dev rigs without reliable internet.
+  </Card>
+</CardGroup>
+
+### When cloud wins (beyond cost)
+
+Be honest about when cloud is the right call:
+
+- **Bursty or low-volume use.** A few hundred requests per week makes cloud dramatically cheaper.
+- **Multi-region serving.** Self-host doesn't replicate; cloud does.
+- **Frontier-quality output.** Claude Sonnet / Opus are smarter than Qwen3.6-27B on complex reasoning. If the work needs the smartest available model, cloud is the only path right now.
+- **Maintenance budget.** Cloud handles upstream-bug routing, model updates, and hardware failures. Self-host requires someone to read the GitHub issue tracker and roll updates.
+
+### When club-3090 is genuinely better than both
+
+A specific class of workload tilts hardest toward this stack:
+
+- **Heavy agentic IDE flows** (Cursor / Cline / Aider / Continue). High request rate, large tool-call payloads, sub-second TTFT required, OK with Qwen-class quality.
+- **Privacy-sensitive analytical workloads** that fit Qwen3.6-27B's capability bar.
+- **Long-context experimentation** where cloud's 128K–256K context tier costs significantly more per million tokens, but you have the hardware to run 262K locally.
+
+For these workloads the cost math shifts strongly in favor of self-host even at moderate volumes, and the latency and privacy story is independent of the cost calculation.
+
+## Decision framework
+
+| If you want… | Pick |
+|---|---|
+| GUI desktop chat, exploratory model browsing | LM Studio |
+| Easiest "does this run?" first contact | Ollama |
+| Same llama.cpp engine without Docker | Raw llama.cpp build |
+| Bursty low-volume work, smartest-model quality | Cloud API |
+| Tested OpenAI-compat endpoint with vLLM features, full ctx, no cliffs on tools | **club-3090** |
+| Heavy agentic IDE work, sub-second TTFT, no rate limits | **club-3090** |
+| Building or learning the serving stack itself | **club-3090** |

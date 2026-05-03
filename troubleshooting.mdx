@@ -1,0 +1,265 @@
+---
+title: "Troubleshooting club-3090 deployments"
+description: "Diagnostic ladder, failure-mode recognition guide, and setup issue resolutions for club-3090 — from boot OOM to tool-call parsing failures."
+---
+
+Most club-3090 issues fall into one of three categories: fundamental stack problems (driver, Docker, model files), single-variable regressions introduced by a config change, or known upstream limitations at specific context depths. The fastest path to a fix is always to isolate which layer is at fault before symptom-matching — the five-step diagnostic ladder below is designed for exactly that.
+
+## Diagnostic ladder
+
+Boot the simplest variant first, then add one variable at a time. If step N works and step N+1 fails, the new variable is the cause. Single-card users run steps 1–3; dual-card users run all five.
+
+<Steps>
+  <Step title="vllm/minimal — base vLLM, nothing else">
+    Tests: hardware, driver, Docker, NVIDIA Container Toolkit, model files, and base vLLM. Strips out everything that could be the cause.
+
+    ```bash
+    bash scripts/launch.sh --variant vllm/minimal
+    ```
+
+    - **Boots cleanly** → your stack is fundamentally sound. Continue to step 2.
+    - **Fails** → the issue is fundamental (driver mismatch, model files missing or corrupt, container runtime, base vLLM image). Fix at this layer before trying anything else. Run `bash scripts/report.sh > my-rig.md` and file a bug with that output.
+  </Step>
+  <Step title="vllm/tools-text — add Genesis + MTP + fp8 KV">
+    Adds: Genesis patch tree + MTP K=3 spec-decode. Still fp8 KV (no TQ3 yet).
+
+    ```bash
+    bash scripts/switch.sh vllm/tools-text
+    ```
+
+    - **Boots cleanly** → Genesis + MTP layer is sound. Continue to step 3.
+    - **Fails** → narrow to Genesis or MTP specifically. The most common cause: the on-disk Genesis tree at `models/qwen3.6-27b/vllm/patches/genesis/` is out of sync with `GENESIS_PIN` in `scripts/setup.sh`. Re-run `bash scripts/setup.sh qwen3.6-27b` to refresh the tree.
+  </Step>
+  <Step title="vllm/long-text — add TQ3 KV + 180K context">
+    Adds: TurboQuant 3-bit KV + long-context handling. This is the production-target single-card config.
+
+    ```bash
+    bash scripts/switch.sh vllm/long-text
+    ```
+
+    - **Boots cleanly** → single-card stack fully validated. If you only need single-card, stop here.
+    - **Fails** → narrow to TQ3 or long-context specifically. If `tools-text` worked but `long-text` doesn't, the issue is in TQ3 KV setup, the GDN cliff envelope (>60K single prompts hit the hardware wall on 24 GB), or Cliff 1 mech B compile-path — which has been closed since Genesis v7.66 + PN25. Confirm your Genesis tree is at v7.69 (`2db18df`).
+  </Step>
+  <Step title="vllm/dual — TP=2 + 2 streams, no Genesis (dual-card only)">
+    Adds: TP=2 NCCL coordination + multi-GPU memory split. `dual.yml` is intentionally Genesis-less — fp8 KV + TP=2 doesn't trigger the cudagraph bug class Genesis was built to patch.
+
+    ```bash
+    bash scripts/switch.sh vllm/dual
+    ```
+
+    - **Boots cleanly with steps 1–3 also passing** → TP=2 path works. Continue to step 5.
+    - **Fails despite step 3 working** → the issue is in TP=2 NCCL coordination or multi-GPU memory budget. WSL2 is the most common trigger (its vGPU layer adds memory-accounting wrinkles that bare-metal Linux doesn't have). If you're on WSL2 and hitting this, see the WSL2 OOM entry below or switch to single-card `long-text`.
+  </Step>
+  <Step title="vllm/dual-turbo — full dual-card stack with TQ3 + Genesis (dual-card only)">
+    Adds: TQ3 KV + Genesis on top of TP=2 + 4-stream concurrency.
+
+    ```bash
+    bash scripts/switch.sh vllm/dual-turbo
+    ```
+
+    - **Boots and verify-stress passes** → full dual-card stack validated.
+    - **Fails despite steps 3 and 4 working** → the bug is specifically in the multi-card TQ3 + Genesis intersection. File a bug with `bash scripts/report.sh --full` output; this is a narrow surface that needs careful investigation.
+  </Step>
+</Steps>
+
+<Note>
+If you're on dual-card hardware and hitting issues, still run steps 1–3 on a single card first. It's the only way to tell apart "issue in single-card stack that also breaks dual" from "issue specific to TP=2 NCCL / multi-GPU coordination."
+</Note>
+
+---
+
+## Failure mode recognition
+
+<AccordionGroup>
+  <Accordion title="GPTQ_MARLIN_MIN_THREAD_N (64) > out_features — container dies at boot">
+    **Symptom:** Container exits immediately with a log line containing `GPTQ_MARLIN_MIN_THREAD_N (64) > out_features`.
+
+    **Cause:** The dual-card vLLM compose mounts the patched Marlin fork from `/opt/ai/vllm-src/`. This error means that mount doesn't exist or the fork's kernel files are missing. Tracked as [vllm#40361](https://github.com/vllm-project/vllm/pull/40361) — open upstream, drops out as a setup dependency when it merges.
+
+    **Fix:**
+    ```bash
+    sudo mkdir -p /opt/ai && sudo chown $USER /opt/ai
+    git clone -b marlin-pad-sub-tile-n \
+      https://github.com/noonghunna/vllm.git \
+      /opt/ai/vllm-src
+    ```
+    Then re-run `bash scripts/switch.sh vllm/dual`.
+  </Accordion>
+  <Accordion title="Container dies during DFlash boot">
+    **Symptom:** `dual-dflash.yml` or `dual-dflash-noviz.yml` container exits shortly after starting, with a dtype-related error in the logs.
+
+    **Cause:** vLLM [#40334](https://github.com/vllm-project/vllm/pull/40334) — `combine_hidden_states` dtype mismatch when DFlash spec-decode runs with the default dtype. The shipped composes already set `--dtype bfloat16` as the workaround.
+
+    **Fix:** Confirm the compose you're using has `--dtype bfloat16` in the vLLM command line. If you've customized the compose and removed it, add it back.
+  </Accordion>
+  <Accordion title="Tool calls return &lt;tool_call&gt; as plain text">
+    **Symptom:** The model's reply contains `<tool_call>{"name": "get_weather", ...}</tool_call>` as a raw string instead of structured `tool_calls[]` in the response JSON.
+
+    **Cause:** Genesis patches didn't apply. The Qwen3 tool-call extraction patch (part of the Genesis tree) didn't load, so the model emits the raw token format instead of having it parsed into the API response.
+
+    **Fix:**
+    1. Check the container logs for `[Genesis] FAILED` or the absence of `apply_all elapsed`.
+    2. Re-run `bash scripts/setup.sh qwen3.6-27b` to ensure the Genesis tree is at `GENESIS_PIN=2db18df`.
+    3. Restart with `bash scripts/switch.sh vllm/tools-text` (the most straightforward tools-capable variant).
+    4. Re-run `bash scripts/verify.sh` to confirm check 4 passes.
+  </Accordion>
+  <Accordion title="OOM during prefill at 60K+ tokens (Cliff 2)">
+    **Symptom:** HTTP 500 or container crash when sending a single prompt above ~60K tokens on a 24 GB single-card config.
+
+    **Cause:** DeltaNet GDN forward state OOM. The `chunk_gated_delta_rule_fwd` kernel allocates intermediate buffers proportional to `seq_len`. On a single 24 GB GPU, 60K tokens is the hardware-physical ceiling even with Genesis v7.69 (PN32 GDN chunked-prefill + P103) and the vLLM#35975 backport (`~444 MiB` freed at boot).
+
+    **Options:**
+    - For single-prompt workloads in the 60–262K range: switch to `llamacpp/default` (no cliffs at 262K, ~21 TPS)
+    - For high-throughput multi-user workloads up to 262K: use `vllm/dual` or `vllm/dual-turbo` (TP=2 splits activation memory across cards; verified at 237K)
+    - On a single card, stay within the 60K envelope with `vllm/long-text` (180K balanced) or `vllm/long-text-no-mtp` (200K, no MTP)
+
+    <Warning>
+    There is no single-card vLLM workaround for prompts >60K on 24 GB. This is a hardware-physical limitation documented in [`docs/UPSTREAM.md`](/upstream). Dual-card TP=2 and llama.cpp are the correct off-ramps.
+    </Warning>
+  </Accordion>
+  <Accordion title="OOM during prefill at 25K+ tool response (Cliff 1)">
+    **Symptom:** HTTP 500 during prefill of a multi-turn conversation where a tool message contains ~25K+ tokens. Historically seen on TQ3 single-card configs.
+
+    **Cause:** FFN intermediate buffer (`SiluAndMul` output) and FA2 softmax_lse workspace sized by `max_model_len` rather than the actual prompt. **Closed on all shipped single-card vLLM variants** as of 2026-04-30 PM via Genesis PN12 anchor sidecar, PN8 (FP8+MTP path), PN17, and P15B.
+
+    **Fix:** If you're still hitting this, confirm your Genesis tree is at v7.69 (`2db18df`). Run `bash scripts/verify-stress.sh` — check 2 (tool response prefill OOM) should pass. If it doesn't, re-run `bash scripts/setup.sh qwen3.6-27b` and try again.
+  </Accordion>
+  <Accordion title="WSL2 GPU OOM despite ample VRAM">
+    **Symptom:** vLLM fails during model loading with `Tried to allocate ~44 MiB` errors despite `nvidia-smi` showing plenty of free VRAM. The log line `Auto-prefetch is disabled because ... checkpoint size (17.69 GiB) exceeds 90% of available RAM` confirms the real cause.
+
+    **Cause:** WSL2 allocates 50% of Windows host RAM by default (or 8 GB, whichever is smaller). The 17.69 GB checkpoint won't load if WSL2 has less than ~18 GB available. With restricted RAM, vLLM disables auto-prefetch, falls back to a slow streaming path, and TP=2 concurrent loading fragments the CUDA allocator. First documented in [club-3090#32](https://github.com/noonghunna/club-3090/issues/32).
+
+    **Fix:**
+    1. Open `C:\Users\<You>\.wslconfig` (create it if it doesn't exist)
+    2. Add:
+       ```ini
+       [wsl2]
+       memory=24GB
+       swap=8GB
+       ```
+    3. From PowerShell: `wsl --shutdown`
+    4. Restart your WSL terminal and verify with `free -h` — should show 24Gi total
+
+    `bash scripts/report.sh` captures the smoking-gun log line automatically in its boot-log highlights section.
+  </Accordion>
+  <Accordion title='"Empty response" through VS Code Copilot LLM Gateway'>
+    **Symptom:** Requests through VS Code Copilot's LLM Gateway return empty responses or truncated output. Requests from other clients (Cline, Cursor, curl) work fine.
+
+    **Cause (two separate issues):**
+    1. Copilot sends ~20K tokens of tool-schema preamble (50+ VS Code tools) on every request, consuming most of a small context budget. You need at least 48K context — use `vllm/tools-text` (75K).
+    2. Copilot sometimes sends `max_tokens=64` on probe-style requests. With `tool_choice: required`, the model must emit a tool-call JSON that wraps a file path — 64 tokens isn't enough, the JSON gets truncated, and the gateway reports "empty response." This is a client-side limit.
+
+    **Fix:**
+    ```bash
+    bash scripts/switch.sh vllm/tools-text
+    ```
+
+    Also confirm Copilot's `max_tokens` setting is not capped at a small value. Full debug-log analysis is in [club-3090#2](https://github.com/noonghunna/club-3090/issues/2).
+
+    <Note>
+    Genesis P68/P69 (which silently rewrote `tool_choice: auto → required` and injected "must use a tool" prompts at >8000 chars) are disabled in all shipped composes. If you see this behavior, check whether a custom compose has re-enabled those env vars.
+    </Note>
+  </Accordion>
+  <Accordion title="Per-stream TPS lower than expected">
+    **Symptom:** The throughput you're seeing is noticeably below the benchmark numbers in the README.
+
+    **First check — run a proper bench:**
+    ```bash
+    bash scripts/bench.sh
+    ```
+
+    Run-to-run variance is ~5% (CV). Single-shot measurements are unreliable. The canonical protocol is 3 warmup + 5 measured runs — summary mean and CV tell you whether you're actually below expected or just hit a cold run.
+
+    **Other common causes:**
+    - Power cap below 230 W (this rig benches at 230 W; 280 W gives ~+5%, 350 W ~+10%)
+    - Wrong variant for your prompt shape (don't pick `long-vision` if you don't need 198K context)
+    - Genesis tree drift — `GENESIS_PIN` out of sync changes AL by ±15%
+    - You're decoding into a long loaded context (loaded-context decode is 2–4× colder than short-prompt decode on any LLM)
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Setup issues
+
+<AccordionGroup>
+  <Accordion title='Container fails: "Free memory is less than desired GPU memory utilization"'>
+    **Error:**
+    ```
+    ValueError: Free memory on device cuda:0 (22.76/24.0 GiB) on startup
+    is less than desired GPU memory utilization (0.97, 23.28 GiB).
+    ```
+
+    vLLM reserves `mem-util × total VRAM` of *currently-free* VRAM before booting. If anything is holding GPU memory (X11/Wayland compositor, a leftover container, Python process, browser GPU acceleration), the check fails. Most common with `tools-text.yml` (0.97) and the `long-*` variants (0.98 / 0.985).
+
+    **Option 1 — free the VRAM (preferred):**
+    ```bash
+    # Check what's using VRAM
+    nvidia-smi
+
+    # Stop leftover containers
+    docker rm -f $(docker ps -aq --filter "name=vllm-")
+
+    # Log out of GUI / kill GPU-using processes, then retry
+    ```
+
+    **Option 2 — lower mem-util in the compose:**
+    In the compose file, drop `--gpu-memory-utilization 0.97` to `0.94` and reduce `--max-model-len` proportionally. The 0.97/0.98/0.985 defaults assume a headless rig with ≥23.3 GiB consistently free. On a desktop session, `0.92`–`0.94` is the safer ceiling.
+  </Accordion>
+  <Accordion title="My GPU isn't card 0">
+    Pass `CUDA_VISIBLE_DEVICES` to override which physical card index is exposed to the container. The compose files inherit it from your shell environment.
+
+    **Single-card on non-default index:**
+    ```bash
+    CUDA_VISIBLE_DEVICES=2 bash scripts/launch.sh --variant vllm/default
+    ```
+
+    **Dual-card on non-default indices:**
+    ```bash
+    CUDA_VISIBLE_DEVICES=2,3 bash scripts/launch.sh --variant vllm/dual
+    ```
+
+    You can also set this permanently in `.env`:
+    ```bash
+    # .env
+    CUDA_VISIBLE_DEVICES=2,3
+    ```
+  </Accordion>
+  <Accordion title="Running multiple variants at once on the same machine">
+    Each variant needs a different host port. Set `PORT` per-invocation or in `.env`:
+
+    ```bash
+    # Start a second variant on a different port
+    PORT=9876 bash scripts/switch.sh vllm/minimal
+    ```
+
+    Or in `.env`:
+    ```bash
+    PORT=9876
+    ```
+
+    Every shipped compose reads `${PORT:-<default>}` for the host-side port mapping. See the [default ports table](/scripts#default-ports-per-variant) for each variant's default.
+
+    <Warning>
+    Two configs simultaneously typically don't fit on 24 GB VRAM. Running two variants at once on a single 3090 will OOM unless you're using very small contexts on both.
+    </Warning>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Filing a bug
+
+Run `report.sh` before filing — it collects everything a maintainer needs in one paste:
+
+```bash
+bash scripts/report.sh --verify > my-rig.md
+```
+
+Add `--bench` if the issue is TPS-related:
+
+```bash
+bash scripts/report.sh --full > my-rig.md
+```
+
+Then open a new issue using the [bug report template](https://github.com/noonghunna/club-3090/issues/new?template=bug-report.yml), which asks for: `docker logs --tail 100`, `verify-full.sh` output, `nvidia-smi`, your compose variant, and the repo commit. Skipping these means the first reply will just ask for them.

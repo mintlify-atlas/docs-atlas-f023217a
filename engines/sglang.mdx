@@ -1,0 +1,97 @@
+---
+title: 'SGLang on RTX 3090 — blocked status and watch list'
+description: 'SGLang is currently blocked on Qwen3.6-27B-int4-AutoRound + RTX 3090 by two bugs. Learn what blocks it, what would unblock it, and when to revisit.'
+---
+
+SGLang is a compelling inference engine for high-throughput multi-tenant serving: its RadixAttention system shares prefix KV cache across concurrent requests automatically, its structured-output-aware scheduler batches constraint-decoding work efficiently, and it often beats vLLM by 10–30% on aggregate throughput when both work. For Qwen3.6-27B on RTX 3090 hardware, however, SGLang is currently blocked by two bugs — one in the Marlin INT4 kernel and one in the DeltaNet/GDN hybrid attention architecture. This page explains both blockers, what would clear them, and what to watch upstream.
+
+<Warning>
+SGLang does not run cleanly on Qwen3.6-27B-int4-AutoRound + RTX 3090 today. Do not attempt production use. The placeholder recipe below is listed for shape only — it will crash on the Marlin pad bug.
+</Warning>
+
+## What's blocked and why
+
+### Blocker 1 — Marlin pad-sub-tile-n bug
+
+SGLang's Marlin INT4 kernel has the same `pad-sub-tile-n` constraint we hit on vLLM with TP=2. When the weight tensor's column count isn't a multiple of the tile size expected by the kernel, the Marlin kernel crashes. We filed [vllm#40361](https://github.com/vllm-project/vllm/pull/40361) for the vLLM side; the equivalent fix applies to SGLang's Marlin call site, but we haven't yet filed an SGLang PR (vLLM was the priority).
+
+Two paths to resolution:
+
+- **Upstream Marlin landing** — if the fix lands in the shared Marlin upstream and SGLang picks it up, you get it for free.
+- **SGLang-side patch** — the same kernel-line check + pad logic applied directly in SGLang's Marlin call site. Could be filed as a standalone SGLang PR.
+
+### Blocker 2 — EAGLE spec-decode + DeltaNet KV rollback
+
+Qwen3.6-27B is a hybrid architecture: standard attention layers alternate with DeltaNet/GDN linear-attention layers. EAGLE (SGLang's MTP-equivalent speculative decoding) requires the model to roll back its KV cache when speculative tokens are rejected. Standard attention layers handle this trivially — the KV entries for rejected positions are simply discarded. DeltaNet layers maintain a recurrent state that does not support clean rollback.
+
+This is an architectural constraint, not an SGLang-specific bug. It affects EAGLE across all engines on this model family. MTP (vLLM's approach) sidesteps the issue by using a separate draft head rather than rollback-based speculation.
+
+## Pros when unblocked
+
+| Pro | Detail |
+|---|---|
+| **High-throughput multi-tenant serving** | RadixAttention automatically shares prefix KV across requests. Multi-tenant aggregate throughput often beats vLLM by 10–30%. |
+| **Structured-output-aware scheduling** | Prioritizes batched constraint-decoding requests for better GPU utilization. |
+| **First-class OpenAI API** | Same level of API parity as vLLM — chat, vision, tools, streaming, structured output. |
+| **Active development** | Smaller community than vLLM but engaged maintainers who respond quickly to reported issues. |
+
+## Watch list — what would unblock SGLang on this stack
+
+<Note>
+Both conditions below must be met before SGLang becomes a validated alternative. Either condition alone is not sufficient for a working production config.
+</Note>
+
+### 1. Marlin pad-sub-tile-n fix landing on SGLang
+
+Track our [vllm#40361](https://github.com/vllm-project/vllm/pull/40361). When the fix lands upstream in vLLM and propagates to the shared Marlin code, SGLang can pick it up. Alternatively, someone can port the same patch directly to SGLang's Marlin call site.
+
+### 2. DeltaNet KV rollback support
+
+Track these upstream issues:
+
+- [vllm#39931](https://github.com/vllm-project/vllm/issues/39931) — Qwen3-Next hybrid attention rollback support
+- [vllm#40124](https://github.com/vllm-project/vllm/issues/40124) — related upstream issue
+- [`flash-linear-attention`](https://github.com/fla-org/flash-linear-attention) — the underlying library needs rollback hooks added; this is the architectural change that unblocks EAGLE across all engines on Qwen3-Next family
+
+When DeltaNet rollback lands, EAGLE spec-decode becomes possible on Qwen3-Next across vLLM, SGLang, and any other engine that integrates it.
+
+### 3. (Optional) FlashKDA Hopper kernels for Ampere
+
+FlashKDA (Kimi Delta Attention CUTLASS kernels) would substantially reduce the GDN forward cost on this stack, but current implementations target Hopper (H100/H200). Not an unblocker — Ampere support would need to be added or vLLM/SGLang would need to adopt the `flash-linear-attention` backend with Ampere kernels. Watch list only.
+
+## Recipe placeholder (do not use)
+
+This is the shape of the recipe we would ship once both blockers clear. **Do not run this today** — it crashes on the Marlin pad bug.
+
+```bash
+# Shape only — will crash on Marlin pad bug until vllm#40361 equivalent lands on SGLang
+docker run --gpus all --shm-size 16g \
+  -v /mnt/models/huggingface/qwen3.6-27b-autoround-int4:/model \
+  -p 8020:30000 \
+  lmsysorg/sglang:latest \
+  python -m sglang.launch_server \
+    --model-path /model \
+    --quantization awq_marlin \
+    --tp-size 1 \
+    --mem-fraction-static 0.92 \
+    --context-length 65536 \
+    --speculative-algorithm EAGLE \
+    --speculative-draft-model-path <eagle-draft-path> \
+    --speculative-num-steps 3
+```
+
+## When SGLang is the right pick
+
+Once unblocked, SGLang is the better choice over vLLM when:
+
+- You're serving multiple concurrent users with shared prompt prefixes (system prompts, RAG context) — RadixAttention's prefix sharing reduces KV recomputation dramatically
+- You're running batched structured-output workloads (constraint decoding, JSON schema enforcement at scale)
+- You want the best multi-tenant aggregate throughput and can accept a smaller community + fewer Qwen3-Next-specific patches
+
+Until then: [vLLM](/engines/vllm) is the validated option for serious local use, and [llama.cpp](/engines/llama-cpp) is the right pick for lighter setups or non-NVIDIA hardware.
+
+## See also
+
+- [vLLM engine page](/engines/vllm) — the current validated path
+- [llama.cpp engine page](/engines/llama-cpp) — the lightweight alternative
+- [Engines overview](/engines/overview) — full engine comparison and decision guide

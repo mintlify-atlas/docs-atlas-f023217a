@@ -1,81 +1,152 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
-icon: 'rocket'
+title: "Get started with club-3090: six steps to first API call"
+description: "Clone the repo, download Qwen3.6-27B, boot a config with the interactive wizard, and send your first API request — all in one session."
 ---
 
-## Get started in three steps
+This guide walks you through the full first-run setup: cloning the repo, downloading and verifying the model weights, picking a config with the interactive launcher, running a sanity check, benchmarking, and switching variants later. You need at least one RTX 3090 and a Linux machine with Docker installed. See [Hardware requirements](/hardware) if you're not sure your setup qualifies.
 
-Get your documentation site running locally and make your first customization.
+<Steps>
 
-### Step 1: Set up your local environment
+<Step title="Clone the repo">
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+```bash
+git clone https://github.com/noonghunna/club-3090.git
+cd club-3090
+```
 
-### Step 2: Deploy your changes
+</Step>
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+<Step title="Download and verify the model weights">
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+Run `setup.sh` with the model name. The script clones the Genesis patch tree, downloads the Lorbus AutoRound INT4 weights (~20 GB), and SHA-verifies every shard:
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+```bash
+bash scripts/setup.sh qwen3.6-27b
+```
 
-### Step 3: Go live
+By default, weights land in `<repo>/models-cache/`. Override with `MODEL_DIR` if you keep weights on a separate disk:
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+```bash
+MODEL_DIR=/mnt/models bash scripts/setup.sh qwen3.6-27b
+```
 
-## Next steps
-
-Now that you have your docs running, explore these key features:
-
-<CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
-</CardGroup>
+The script is idempotent — safe to re-run. It skips steps already done.
 
 <Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
+  `setup.sh` runs preflight checks before downloading: it verifies Docker is running, at least one GPU is visible, and you have enough free disk space (25 GB by default). If a check fails, the script prints an actionable hint and exits before touching anything.
 </Note>
+
+</Step>
+
+<Step title="Pick a config and boot it">
+
+Run the interactive wizard. It asks how many GPUs you have and what your workload is, then boots the right compose config:
+
+```bash
+bash scripts/launch.sh
+```
+
+If you already know what you want, skip the wizard with `--variant`:
+
+<CodeGroup>
+
+```bash Single card — recommended chat/agents
+bash scripts/launch.sh --variant vllm/long-vision
+```
+
+```bash Single card — IDE agent / long text
+bash scripts/launch.sh --variant vllm/long-text
+```
+
+```bash Single card — max context (200K, no MTP)
+bash scripts/launch.sh --variant vllm/long-text-no-mtp
+```
+
+```bash Single card — bulletproof, no cliffs
+bash scripts/launch.sh --variant llamacpp/default
+```
+
+```bash Dual card — balanced default
+bash scripts/launch.sh --variant vllm/dual
+```
+
+```bash Dual card — peak code TPS
+bash scripts/launch.sh --variant vllm/dual-dflash-noviz
+```
+
+</CodeGroup>
+
+To see every available variant:
+
+```bash
+bash scripts/switch.sh --list
+```
+
+`launch.sh` calls `switch.sh` (brings down any running stack, brings up the new one) and then runs `verify-full.sh` automatically so you know the server is healthy before you point a client at it.
+
+</Step>
+
+<Step title="Send a sanity request">
+
+Once the launcher prints `Application startup complete`, send a test completion. The launcher also prints this exact curl for you:
+
+```bash
+curl -sf http://localhost:8020/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3.6-27b-autoround","messages":[{"role":"user","content":"Capital of France?"}],"max_tokens":200}'
+```
+
+You should get a JSON response with `"Paris"` in the content. If you get no response, check `docker logs <container-name>` (e.g., `docker logs vllm-qwen36-27b-long-text`) — the server may still be loading weights. The `launch.sh` output prints the exact container name.
+
+<Note>
+  Dual-card variants listen on a different port by default (`8010` for `vllm/dual`, `8011` for `vllm/dual-turbo`). The launcher prints the correct URL for whichever variant you booted.
+</Note>
+
+</Step>
+
+<Step title="Run the canonical benchmark">
+
+Once the server is serving cleanly, run the benchmark to get your baseline TPS numbers:
+
+```bash
+bash scripts/bench.sh
+```
+
+The bench runs 3 warmup passes followed by 5 measured passes of the canonical prompts (800-word narrative + quicksort code). It reports wall-time TPS, engine-internal decode TPS, and TTFT mean ± std for each prompt.
+
+</Step>
+
+<Step title="Switch variants later">
+
+You don't need to re-run the wizard to change configs. Use `switch.sh` directly — it brings down the running stack and brings up the new one:
+
+```bash
+bash scripts/switch.sh vllm/long-vision     # single-card, 145K ctx + vision
+bash scripts/switch.sh llamacpp/default     # single-card, 262K, no cliffs
+bash scripts/switch.sh vllm/dual            # dual-card, 262K + vision
+```
+
+</Step>
+
+</Steps>
+
+<Note>
+  `launch.sh` runs `verify-full.sh` automatically after booting. You can also run it manually at any time — it performs 8 checks in ~1–2 minutes: server reachability, Genesis patch application, basic completion, tool calling, streaming, thinking mode, output quality, and MTP acceptance length. For longer stress tests (longctx needle ladder, large prefill OOM detection), run `bash scripts/verify-stress.sh` (~5–10 min).
+</Note>
+
+## What's next
+
+<CardGroup cols={2}>
+  <Card title="Single card guide" icon="microchip" href="/single-card">
+    Full workload-to-config map for 1× 3090: which variant to pick and why, VRAM budget, and per-config pitfalls.
+  </Card>
+  <Card title="Dual card guide" icon="server" href="/dual-card">
+    Dual-card variants with throughput data, DFlash setup, and VRAM split diagrams.
+  </Card>
+  <Card title="Client examples" icon="code" href="/client-examples">
+    Python, TypeScript, and curl snippets. Connection settings for Open WebUI, Cline, and Cursor.
+  </Card>
+  <Card title="Engine overview" icon="gauge-high" href="/engines/overview">
+    Compare vLLM, llama.cpp, and SGLang with a decision tree and pros/cons matrix.
+  </Card>
+</CardGroup>

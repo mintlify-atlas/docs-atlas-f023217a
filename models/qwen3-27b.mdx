@@ -1,0 +1,154 @@
+---
+title: "Qwen3.6-27B on RTX 3090: model reference"
+description: "Quantization options, VRAM allocation, recommended single-card configs, what's working and what's not, and the Genesis patch surface for vLLM."
+---
+
+Qwen3.6-27B is a 27-billion-parameter dense language model from the Qwen3-Next family. It uses a hybrid DeltaNet + standard attention architecture (48 GDN layers + 16 standard attention layers), includes a vision tower for image input, and ships an integrated MTP spec-decode head. With the right quantization and patch stack, it fits comfortably on a single RTX 3090 and delivers competitive throughput for coding agents, tool-calling, and long-context workloads.
+
+---
+
+## What Qwen3.6-27B is
+
+- **27B-parameter dense model** with a hybrid DeltaNet/GDN + standard attention architecture
+- **Vision support** — images passed via OpenAI-compat `messages[].content` format; vision tower adds ~0.5–1.0 GB VRAM
+- **MTP spec-decode head** — single-token head trained jointly with the main model; `num_speculative_tokens=3` is the default
+- **Engines:** vLLM (full features) · llama.cpp (max context, no prefill cliffs) · SGLang (currently blocked)
+
+---
+
+## Quantization decision
+
+The stack defaults to `Lorbus/Qwen3.6-27B-int4-AutoRound`. The table below covers the full option space:
+
+| Quant | Stack support | Bench TPS | Trade-offs |
+|---|---|---|---|
+| **Lorbus AutoRound INT4** ⭐ | vLLM `--quantization auto_round` | 51–89 TPS depending on config | +9% over AWQ on this model; BF16 `mtp.fc` head preserved — required for MTP spec-decode |
+| AWQ INT4 | vLLM `--quantization awq` | 38 TPS @ 8K | Works; slower; no spec-decode advantage |
+| GPTQ INT4 (palmfuture) | vLLM `--quantization gptq` | 137 TPS @ 262K dual-card | Older path; Marlin pad-sub-tile-n bug not reduced on our AWQ+DFlash path |
+| GGUF Q3_K_XL (Unsloth dynamic) | llama.cpp only | 21 TPS @ 262K | One Docker line, no patches, no Cliff 1/2; ⭐ Marie's Kaitchup eval picks this as optimal accuracy/footprint |
+| GGUF Q4_K_M | llama.cpp only | ~21–28 TPS | Heavier than Q3_K_XL; quality close |
+
+<Note>
+The AutoRound INT4 quant's key property is that it ships `mtp.fc.weight` as an unquantized BF16 tensor. A vanilla `auto-round` run packs it as INT4, which causes vLLM to silently skip it (parameter name mismatch), resulting in 0% draft acceptance. Quick check: look for `mtp.fc.weight` (not `mtp.fc.qweight`) in the safetensors index.
+</Note>
+
+---
+
+## VRAM allocation
+
+The diagram below shows per-card VRAM allocation across single-card (TP=1) and dual-card (TP=2) configs. Four buckets compete for the 24 GB budget:
+
+- **Weights** — ~14 GB for the AutoRound INT4 model at TP=1 (halved per card at TP=2)
+- **KV cache** — TurboQuant 3-bit KV pool; size is a function of `mem-util` and `max_model_len`
+- **Vision tower** — persistent ~1 GB when enabled; tightens the activation budget on long-vision configs
+- **Activations + cudagraph headroom** — FFN intermediates, Genesis patch pools, CUDA graph capture buffers
+
+<Info>
+  The VRAM allocation diagram (`vram-budget-combined.png`) is generated from source via `python3 tools/charts/gen-vram.py`. Re-generate it after any config change and check `docs/img/` in the repo.
+</Info>
+
+---
+
+## Recommended single-card configs
+
+As of Genesis v7.69 dev tip (commit `2db18df`, 2026-05-02 PM) with the local `vllm#35975` inputs-embeds backport:
+
+| Variant | Max ctx | TPS | VRAM util | Notes |
+|---|---|---|---|---|
+| `long-text.yml` | 180K | 67 code / 50 narr | 0.93 | **Default.** IDE-agent + steady-state. MTP K=3, AL 3.34–3.51. Cliff 1 + Cliff 2 60K closed. |
+| `long-vision.yml` | 145K | ~51–67 | 0.95 | Vision tower enabled. Same v7.69 patch stack. Cliff 2 60K closed. |
+| `long-text-no-mtp.yml` | 200K | ~33–40 | 0.95 | MTP off; ~30% decode TPS trade for larger KV pool. Use when one-shot input >50K. |
+| `bounded-thinking.yml` | 180K | ~53 (grammar overhead) | 0.95 | Structured CoT grammar in reasoning. +4.3pp HE+ / +24pp LCB v6 vs free thinking. See [Structured CoT](/models/structured-cot). |
+| `llamacpp/default` | 262K + vision | ~21 TPS | ~21 GB | Different engine; no prefill cliffs anywhere. Production-safe for unpredictable inputs. |
+
+<Warning>
+Single prompts larger than 60K tokens still hit the 24 GB hardware-physical wall on all single-card vLLM variants. For one-shot prompts >60K, use dual-card TP=2 (`dual.yml`, verified at 237K) or llama.cpp single (262K).
+</Warning>
+
+---
+
+## What's working
+
+<AccordionGroup>
+  <Accordion title="Vision">
+    Images in messages via the OpenAI-compat format. The vision tower is small (~0.5–1.0 GB VRAM); each image consumes 640–1280 tokens at default resolution. Quality is good for charts, screenshots, and natural images. Less reliable for OCR on dense text. This model is vision-input-only — no image generation.
+  </Accordion>
+
+  <Accordion title="Tool calling">
+    `tools=[...]` + `tool_choice="auto"`, parsed cleanly into `tool_calls[]`. Genesis v7.62.x ships PN11 (Quentin-M's streaming-tool-call `IndexError` fix from vllm#41142). Streaming tool-call deltas work correctly.
+  </Accordion>
+
+  <Accordion title="Streaming">
+    SSE chunks add up to coherent text. Tool-call deltas stream as well.
+  </Accordion>
+
+  <Accordion title="Reasoning mode">
+    Pass `chat_template_kwargs.enable_thinking=true` for chain-of-thought. vLLM extracts the thinking block into the `reasoning_content` field; llama.cpp emits it inline.
+  </Accordion>
+
+  <Accordion title="Spec-decode">
+    MTP n=3 is the default on vLLM — ~83% per-position-1 accept rate on code; acceptance length ~3.34–3.51. DFlash N=5 is available on dual-card for code-heavy workloads (AL ~4.4–4.7 on code).
+  </Accordion>
+
+  <Accordion title="Sampling">
+    All standard parameters: `temperature`, `top_p`, `top_k`, `repetition_penalty`, JSON-mode, structured output (GBNF grammar), and regex.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## What's not working
+
+<AccordionGroup>
+  <Accordion title="GGUF on vLLM">
+    GGUF for the Qwen3-Next family is not supported in vLLM upstream. Use llama.cpp when you need GGUF on this model.
+  </Accordion>
+
+  <Accordion title="EAGLE spec-decode">
+    Blocked by a DeltaNet rollback issue that's architectural across engines. MTP works; EAGLE does not. Watch vllm#39931 upstream.
+  </Accordion>
+
+  <Accordion title="Single-card single prompts >60K">
+    Cliff 2 (DeltaNet GDN forward OOM) is closed at 60K on the v7.69 stack. The 24 GB hardware-physical wall remains above that. Route prompts >60K to dual-card TP=2 or llama.cpp.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Genesis patch surface
+
+The vLLM composes mount [Sandermage's Genesis tree](https://github.com/Sandermage/genesis-vllm-patches) and apply specific patches at boot. Currently pinned at commit `2db18df` (v7.69 dev tip, 2026-05-02 PM).
+
+Selected highlights — the full env-var stack is in each compose YAML:
+
+| Patch | What it does | Composes |
+|---|---|---|
+| **PN12** | FFN intermediate scratch pool — closes Cliff 1 mech B on TQ3 (Genesis-native on v0.20) | TQ3 paths |
+| **PN17** | FA2 `softmax_lse` runtime clamp — closes Cliff 1 mech A | TQ3 paths |
+| **P38B** | In-source `_continuation_prefill` hook — Genesis #14 fix for compile-path silent no-op | TQ3 paths |
+| **P15B** | FA varlen `max_seqlen_k` clamp at TQ wrapper — Genesis #15 fix | TQ3 paths |
+| **PN32** | GDN chunked-prefill threshold + chunk size (`PN32_GDN_*` env vars) — partial Cliff 2 mitigation | TQ3 paths |
+| **P103** | FLA Cliff 2 chunked `fwd_h` + `fwd_o` orchestrator with worker self-install (v7.69 fix) | TQ3 paths |
+| **P64** | Streaming tool-call edge case | All single-card vLLM with MTP |
+| **P65** | TurboQuant spec-CG downgrade (vllm#40880 fix) | TQ3 paths |
+| **P66** | Cudagraph capture-size divisibility | TQ3 paths |
+| **P67** | TQ multi-query kernel | TQ3 paths |
+| **P68/P69** (50K char threshold) | Long-ctx tool-choice nudge — safe on real IDE-agent prompts since v7.65 raised default 8000 → 50000 | TQ3 paths |
+| **PN34** | Workspace-lock relax env-gate (`PN34_WORKSPACE_LOCK_RELAX=1`) | TQ3 paths |
+| **PN8** | MTP draft online-quant propagation (vllm#40849) — closes Cliff 1 on FP8 path | `tools-text.yml` only |
+
+Two local sidecars apply outside Genesis (post-v7.69):
+
+- **`patch_inputs_embeds_optional.py`** — backport of vllm#35975: skips the `inputs_embeds` GPU buffer for text-only models, freeing ~444 MiB on the 180K + MTP K=3 path. Drop when upstream merges.
+- **`patch_tolist_cudagraph.py`** — guards `.tolist()` calls during CUDA graph capture. Unblocks TurboQuant KV + spec-decode + chunked-prefill on Qwen3-Next dense on Ampere.
+
+<Note>
+Dual-card composes (`dual.yml`, `dual-dflash*`) are Genesis-less by design — FP8 KV + TP=2 + 0.92 mem-util has plenty of headroom and doesn't trigger the cudagraph bugs Genesis was built to patch. `dual-turbo.yml` does mount Genesis (TQ3 path needs P65).
+</Note>
+
+---
+
+## See also
+
+- [Internals](/models/internals) — engineering deep-dive: DeltaNet architecture, AutoRound rationale, Marlin pad patch, DFlash vs MTP, prefill cliff forensics
+- [Structured CoT](/models/structured-cot) — bounded thinking with grammar constraints: benchmarks, configuration, when to use it

@@ -1,0 +1,234 @@
+---
+title: 'llama.cpp on RTX 3090 — GGUF, 262K, and vision'
+description: 'Run Qwen3.6-27B with llama.cpp on a single RTX 3090. Covers GGUF quant picks, the 262K recipe, KV cache types, vision via mmproj, and DFlash spec-decode.'
+---
+
+llama.cpp is the lightweight alternative to vLLM for Qwen3.6-27B. Its value proposition on this hardware is threefold: it delivers 262K context on a single 3090 (versus vLLM's 48K safe default), it starts in ~30 seconds instead of ~2 minutes, and it runs on non-NVIDIA hardware without modification. You give up MTP spec-decode, full OpenAI tool-call parity, and concurrent multi-tenant serving — but if those trade-offs work for your workload, llama.cpp is the simpler and sometimes more capable path.
+
+## TL;DR
+
+- ✅ **Best path for 262K context on a single 3090** — Q4\_K\_M + q4\_0 KV fits in ~21 GB
+- ✅ Vision via `--mmproj` model
+- ✅ Fastest cold-start of any engine (~30 sec)
+- ✅ Smallest footprint — single binary, ~50 MB (Docker image also available)
+- ✅ Works on AMD, Intel, Apple Silicon — vLLM is NVIDIA-only
+- ⚠️ No `--enable-auto-tool-choice` in upstream `llama-server` — need a wrapper for tool calls
+- ⚠️ Single-threaded concurrent serving — sluggish under multi-user load
+- ⚠️ No spec-decode in mainline — DFlash N=5 requires the [Luce z-lab fork](https://github.com/luce-spec/llama-cpp-dflash)
+
+## Why llama.cpp reaches 262K when vLLM can't
+
+The core reason is VRAM economics. AutoRound (vLLM's quant) loads at ~19–20 GB, leaving only ~3–4 GB for KV cache — not enough for a full KV slab at 262K even with TQ3 compression on a single card. A Q3\_K\_XL GGUF loads at ~15–16 GB, leaving ~8–9 GB for KV — comfortably enough with q4\_0 KV.
+
+There's also an architectural difference: vLLM uses paged attention with varlen kernels that pre-allocate worst-case-bound workspaces, while llama.cpp allocates a contiguous KV slab at boot and sizes per-call workspace dynamically by actual token count. This means activation pressure per call is proportional to the real prompt length, not `max-model-len` — which is also why llama.cpp doesn't fire vLLM's prefill cliffs.
+
+## GGUF quant recommendations
+
+GGUFs for this model are available at [unsloth/Qwen3.6-27B-GGUF](https://huggingface.co/unsloth/Qwen3.6-27B-GGUF).
+
+| Quant | Disk | VRAM at idle | Headroom for KV at 262K | When to pick |
+|---|---|---|---|---|
+| **UD-Q3\_K\_XL** ⭐ | ~14.5 GB | ~15–16 GB | ~8–9 GB | **This repo's default** — best accuracy/footprint/token-efficiency balance (validated by Benjamin Marie's eval) |
+| Q4\_K\_M | ~16.8 GB | ~17–18 GB | ~6 GB | Strong quality baseline; default GGUF pick for most guides |
+| Q5\_K\_S | ~19 GB | ~20–21 GB | ~3 GB | Slightly higher quality when headroom allows |
+| Q3\_K\_M | ~13.6 GB | ~14–15 GB | ~9–10 GB | When you need maximum KV headroom |
+
+<Warning>
+Do not use `aria2c` to download multi-GB GGUFs. It silently corrupts files during stall cycles — the file will have the correct size but wrong bytes. Use `hf download` instead, and verify with `sha256sum` if a hash is published.
+</Warning>
+
+```bash
+# Install huggingface-hub with fast transfer support
+pip install 'huggingface-hub[hf_transfer]'
+
+# Download UD-Q3_K_XL (repo default)
+hf download unsloth/Qwen3.6-27B-GGUF \
+  Qwen3.6-27B-UD-Q3_K_XL.gguf \
+  --local-dir /mnt/models/gguf/qwen3.6-27b/
+```
+
+## Docker compose (recommended)
+
+The repo ships two compose files using `ghcr.io/ggml-org/llama.cpp:server-cuda` — no custom build needed.
+
+### Max context — 262K with vision
+
+```bash
+cd models/qwen3.6-27b/llama-cpp/compose
+MODEL_DIR=/mnt/models/gguf docker compose up -d
+```
+
+Memory budget: 14.5 GB (Q3\_K\_XL) + 4.5 GB KV @ 262K + 0.8 GB mmproj ≈ **20 GB / 24 GB**.
+
+### Concurrent slots — 4 parallel users
+
+Trade context for parallelism: same image, `--parallel 4`, smaller context pool. Use this when you need multi-user serving and can accept a lower context ceiling.
+
+## Recipe — standard launch
+
+For a sane mid-context default (65K, chat + light agent work):
+
+```bash
+/opt/llama.cpp/build/bin/llama-server \
+  -m /mnt/models/gguf/qwen3.6-27b/Qwen3.6-27B-Q4_K_M.gguf \
+  -c 65536 \
+  --host 0.0.0.0 --port 8020 \
+  -ngl 999 \
+  --jinja
+```
+
+`-ngl 999` offloads all layers to GPU. Use `-ngl 35` (or similar) to split with CPU if you have less VRAM. `--jinja` enables chat template processing.
+
+## Recipe — 262K context on a single 3090
+
+```bash
+/opt/llama.cpp/build/bin/llama-server \
+  -m /mnt/models/gguf/qwen3.6-27b/Qwen3.6-27B-Q4_K_M.gguf \
+  -ngl 99 \
+  -c 262144 \
+  -np 1 \
+  -fa on \
+  --cache-type-k q4_0 --cache-type-v q4_0 \
+  --host 0.0.0.0 --port 8020 \
+  --jinja
+```
+
+What each flag does:
+
+| Flag | Effect |
+|---|---|
+| `-ngl 99` | Offload all layers to GPU |
+| `-c 262144` | Full 262K context window |
+| `-np 1` | Single user slot — do not set higher; KV pool gets divided across slots, eating your headroom |
+| `-fa on` | Flash attention on — both memory and speed win on Ampere+ |
+| `--cache-type-k q4_0 --cache-type-v q4_0` | The unlock — see KV type table below |
+
+Sustained throughput at 262K with this config is typically **35–45 tok/s** (community-reported flat curve at any in-budget context depth). Measured on this repo's substrate at 21 TPS with UD-Q3\_K\_XL via Docker compose — see [benchmarks](https://github.com/noonghunna/club-3090/blob/master/BENCHMARKS.md) for the regression investigation note.
+
+## Build from source
+
+```bash
+# NVIDIA (CUDA)
+git clone https://github.com/ggerganov/llama.cpp /opt/llama.cpp
+cd /opt/llama.cpp
+cmake -B build -DGGML_CUDA=ON
+cmake --build build --config Release -j
+
+# AMD (ROCm)
+cmake -B build -DGGML_HIPBLAS=ON
+cmake --build build --config Release -j
+
+# Apple Silicon — Metal backend builds by default
+cmake -B build
+cmake --build build --config Release -j
+```
+
+## KV cache type — the biggest single lever
+
+Most tutorials default to `f16` or skip this entirely. On a 24 GB card at 262K, the choice is decisive.
+
+| KV type | Per-token bytes | Fits at 262K on 24 GB | Decode speed | Notes |
+|---|---|---|---|---|
+| `f16` (default) | ~12 KB | ❌ doesn't fit | — | Wrong choice for max-ctx on consumer cards |
+| `q8_0` | ~6 KB | ⚠️ fits at ~23 GB | **~3× slower** | Flash-attention doesn't optimize q8 the way it does q4\_0 on this hardware |
+| **`q4_0`** ⭐ | ~3 KB | ✅ fits at ~21 GB | Full speed (40 tok/s flat) | The right pick for max context |
+| `turbo3` (Tom's fork) | ~2 KB | ✅ with margin | Full speed | Not yet upstream — watch [llama.cpp PR #21089](https://github.com/ggerganov/llama.cpp/pull/21089) |
+
+<Tip>
+The q8 → q4\_0 jump is counter-intuitive because q8 has higher precision. In practice on this hardware, q8 KV hits a slower kernel path in flash-attention, and the precision gain is invisible at quant-noise levels of a 4-bit model. q4\_0 dominates on every practical axis.
+</Tip>
+
+## Vision setup
+
+Download the `mmproj` model alongside the main GGUF:
+
+```bash
+hf download unsloth/Qwen3.6-27B-GGUF \
+  mmproj-F16.gguf \
+  --local-dir /mnt/models/gguf/qwen3.6-27b/
+```
+
+Add `--mmproj` to any launch command:
+
+```bash
+/opt/llama.cpp/build/bin/llama-server \
+  -m /mnt/models/gguf/qwen3.6-27b/Qwen3.6-27B-Q4_K_M.gguf \
+  --mmproj /mnt/models/gguf/qwen3.6-27b/mmproj-F16.gguf \
+  -c 65536 \
+  -ngl 999 \
+  --host 0.0.0.0 --port 8020 \
+  --jinja
+```
+
+Vision queries are OpenAI-compatible once `mmproj` is attached.
+
+## Tool calls (limited)
+
+Upstream `llama-server` has no `--enable-auto-tool-choice`. Three workarounds:
+
+- **Ollama** wraps llama.cpp and adds tool-call extraction via the `TEMPLATE` directive in a Modelfile. Easiest path.
+- **Open WebUI** can do client-side tool-call extraction from `<tool_call>...</tool_call>` strings in completions.
+- **Custom proxy wrapper** — parse tool-call XML out of completions before returning to the client.
+
+For first-class tool calls in OpenAI format, vLLM remains the easier option. See the [vLLM page](/engines/vllm).
+
+## DFlash N=5 spec-decode (Luce fork)
+
+If you want spec-decode equivalent to vLLM's MTP path, build the [Luce z-lab DFlash fork](https://github.com/luce-spec/llama-cpp-dflash):
+
+```bash
+git clone https://github.com/luce-spec/llama-cpp-dflash /opt/llama-cpp-dflash
+cd /opt/llama-cpp-dflash
+cmake -B build -DGGML_CUDA=ON
+cmake --build build --config Release -j
+
+# Download the draft model (~500 MB)
+hf download luce-spec/dflash-qwen3.6-27b-N5 \
+  --local-dir /mnt/models/gguf/qwen3.6-27b-dflash/
+
+# Launch with spec-decode
+/opt/llama-cpp-dflash/build/bin/llama-server \
+  -m /mnt/models/gguf/qwen3.6-27b/Qwen3.6-27B-Q4_K_M.gguf \
+  --draft /mnt/models/gguf/qwen3.6-27b-dflash/dflash-N5.gguf \
+  --draft-max 5 \
+  --draft-min 1 \
+  -c 65536 \
+  -ngl 999 \
+  --host 0.0.0.0 --port 8004 \
+  --jinja
+```
+
+Measured on this stack (single 3090, Q4\_K\_M + DFlash N=5, code prompts): **~106 TPS mean code TPS**, acceptance length 4.74, accept rate 30.6% — matching Luce's published numbers.
+
+<Note>
+The Luce server forks per request, so chat UX feels sluggish under concurrent use (the second request waits on the first). For long single-shot generation tasks — code synthesis, document summarization — the per-request fork is fine.
+</Note>
+
+## Non-NVIDIA hardware notes
+
+llama.cpp is the only engine in this comparison with genuine cross-platform support:
+
+- **AMD (ROCm):** build with `-DGGML_HIPBLAS=ON`. Tested on RX 7900 XTX and MI series cards.
+- **Apple Silicon:** builds with the Metal backend by default. Performance is typically 20–30 TPS on M2/M3 Pro with Q4\_K\_M.
+- **CPU-only:** works, but throughput is a fraction of GPU (3–8 TPS on modern desktop CPUs).
+- **Intel (oneAPI):** build with `-DGGML_SYCL=ON`.
+
+vLLM is NVIDIA-only; SGLang is currently NVIDIA-focused in practice.
+
+## Limitations vs vLLM
+
+| Capability | llama.cpp | vLLM |
+|---|---|---|
+| MTP spec-decode (integrated head) | ❌ mainline; ✅ DFlash fork | ✅ n=3, ~80% acceptance |
+| Auto tool-call extraction | ❌ needs wrapper | ✅ `--enable-auto-tool-choice` |
+| Concurrent multi-tenant | ⚠️ forks per request | ✅ batched serving |
+| TurboQuant KV compression | ❌ (watch [PR #21089](https://github.com/ggerganov/llama.cpp/pull/21089)) | ✅ TQ3 default |
+| Max context on single 3090 | ✅ 262K | 214K text-only / 198K vision |
+| Cross-platform | ✅ AMD / Intel / Apple | ❌ NVIDIA-only |
+| Cold-start | ✅ ~30 sec | ⚠️ ~2 min |
+
+## Watch list
+
+- [llama.cpp PR #21089](https://github.com/ggerganov/llama.cpp/pull/21089) — TurboQuant KV cache landing (CPU first, CUDA follow-on). When the CUDA path lands, `turbo3` becomes a first-class option and context ceilings improve.
+- Mainline Qwen3-Next dense/hybrid attention support — track upstream if you hit edge-case attention bugs.
+- DFlash mainline integration — currently fork-only; watch the Luce z-lab repo for any mainline PR.

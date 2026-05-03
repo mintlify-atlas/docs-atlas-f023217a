@@ -1,0 +1,164 @@
+---
+title: "LLM serving and club-3090 terminology"
+description: "Plain-language definitions for TPS, KV cache, MTP, speculative decoding, TP=2, quantization formats, and every other term used across club-3090 docs."
+---
+
+This glossary covers the terms used throughout club-3090's documentation, grouped by topic. If you're coming from a different background and something's missing, open an issue and we'll add it.
+
+## Throughput and latency
+
+These terms show up in benchmark output and performance discussions. Understanding the distinction between wall TPS and decode TPS is important for comparing configs fairly.
+
+<AccordionGroup>
+  <Accordion title="TPS — tokens per second">
+    How fast the model generates output, measured in tokens per second. Roughly 70 TPS is conversational speed; cloud ChatGPT is ~80–120 TPS. The club-3090 single-card vLLM configs measure 51–89 TPS depending on variant and prompt type.
+  </Accordion>
+  <Accordion title="Wall TPS vs Decode TPS">
+    Two different measurements of throughput — both reported by `bench.sh`:
+
+    - **Wall TPS** = `completion_tokens / wall_time` — user-perceived speed, includes the cost of processing the prompt (prefill) before the first token arrives. For short prompts, wall TPS ≈ decode TPS. For long prompts, prefill dominates and wall TPS can be much lower.
+    - **Decode TPS** = `completion_tokens / (wall_time − TTFT)` — pure model decode rate, excludes prefill cost. This is the "engine speed" number. Reporting only decode TPS on long-prompt workloads gives an inflated impression; reporting only wall TPS gives a deflated impression. Club-3090 reports both.
+
+    The canonical bench prompts (800-word essay + quicksort code) are designed to keep prefill cost small relative to generation, so wall TPS and decode TPS converge there. For document-length inputs, expect them to diverge significantly.
+  </Accordion>
+  <Accordion title="TTFT — time to first token">
+    The delay between sending a request and receiving the first output token. Dominated by prefill cost on long prompts. On short prompts with MTP enabled, TTFT is typically 100–300 ms on a 3090. On a 50K-token prefill, it can be 10+ seconds.
+  </Accordion>
+  <Accordion title="CV — coefficient of variation">
+    The standard deviation of TPS measurements divided by the mean, expressed as a percentage. A lower CV means more predictable performance across runs. Club-3090 targets CV < 5% in canonical benches. If CV is high, more warmup runs are needed before the engine reaches steady state — the default 3 warmup + 5 measured runs is the minimum for a trustworthy mean.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Memory and context
+
+<AccordionGroup>
+  <Accordion title="Prefill">
+    The phase where the model processes the entire input — system prompt, user message, tool schemas, conversation history — before generating the first output token. Prefill is computationally expensive and scales with input length. Short prompts prefill in milliseconds; 60K-token prompts take many seconds. The activation memory peaks during prefill are what cause the OOMs documented in Cliff 1 and Cliff 2.
+  </Accordion>
+  <Accordion title="Decode">
+    The phase after prefill — generating output tokens one at a time (or in parallel batches with speculative decoding). Decode is memory-bandwidth-bound on large models. TPS measurements refer to decode throughput.
+  </Accordion>
+  <Accordion title="KV cache">
+    "Key-value" cache — the model's working memory of the conversation so far, storing the attention key and value tensors for every token in context. Larger context window → bigger KV cache → more VRAM. On a 24 GB 3090, fitting 180K tokens of KV cache requires 3-bit TurboQuant compression (`long-text.yml`); fp8 KV only reaches ~75K (`tools-text.yml`).
+  </Accordion>
+  <Accordion title="Prefix cache">
+    When two requests share the same leading tokens (e.g., the same system prompt), vLLM and llama.cpp skip re-prefilling the shared prefix and serve the KV entries from cache. Especially useful for long-document or long-system-prompt workflows where many requests share a common preamble. No configuration needed — it's on by default.
+  </Accordion>
+  <Accordion title="Context window">
+    The total number of tokens the model can hold in working memory at once — the sum of the input prompt and output generation. Set via `--max-model-len` in vLLM or `-c` in llama.cpp. The club-3090 variants range from 32K (`vllm/minimal`) to 262K (`llamacpp/default` and dual-card).
+  </Accordion>
+  <Accordion title="Activation memory">
+    The transient GPU memory used during the model's forward pass — intermediate tensor outputs at each layer. Distinct from KV cache (which persists across requests) and model weights (fixed at load time). Activation memory peaks during prefill and is the root cause of both Cliff 1 and Cliff 2. Unlike KV cache, activation memory isn't exposed as a tunable parameter; the only mitigations are chunked-prefill (spreads the peak across chunks) and reducing `max_model_len` (reduces the workspace sized to max context).
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Quantization
+
+<AccordionGroup>
+  <Accordion title="Quantization">
+    Compressing model weights from 16-bit floats to 4-bit or 8-bit integers. Lets a 27B-parameter model fit in ~18 GB instead of ~54 GB at BF16, with a small quality loss that depends on the quantization method. Qwen3.6-27B's weights are stored as INT4 (AutoRound); the KV cache uses a separate compression format (TQ3 or fp8 depending on the variant).
+  </Accordion>
+  <Accordion title="AutoRound">
+    Intel's 4-bit quantization method using signed gradient descent to minimize reconstruction error. Gives ~+9% TPS over AWQ on this model. The Lorbus/Qwen3.6-27B-int4-AutoRound weights used by club-3090 preserve the MTP head in BF16 so vLLM can load and use spec-decode.
+  </Accordion>
+  <Accordion title="GPTQ">
+    Layer-wise Hessian-based 4-bit quantization. Mature and broadly supported. Similar quality bar to AutoRound but the GPTQ + DFlash path failed (pad-Marlin × aux-layer interaction), so AutoRound is the production-validated path for this model.
+  </Accordion>
+  <Accordion title="AWQ">
+    Activation-aware salience-scaled 4-bit quantization. Strong baseline. Available as a fallback for users who can't use AutoRound, but measured ~9% lower TPS on this model.
+  </Accordion>
+  <Accordion title="GGUF">
+    Standardized binary format used by llama.cpp, Ollama, and LM Studio. Supports many quantization types: Q3_K_XL (what `llamacpp/default` uses), Q4_K_M, Q5_K_S, IQ4_XS, etc. club-3090 uses Q3_K_XL (Unsloth UD-Q3_K_XL) for the llama.cpp path — it gives the best balance of VRAM usage and quality at 262K context on a 24 GB card.
+  </Accordion>
+  <Accordion title="TurboQuant (TQ3)">
+    A 3-bit KV cache compression scheme used by vLLM. Lets you fit 180K+ context in 24 GB where fp8 KV would only fit ~75K. Enabled in the `long-text`, `long-vision`, `bounded-thinking`, `dual-turbo`, and `default` composes. Requires Genesis patches for stability on Qwen3.6-27B (specifically P65, PN17, P15B, P38B, and PN25).
+  </Accordion>
+  <Accordion title="fp8 / fp8_e5m2">
+    An 8-bit float KV cache format. Larger per-token bytes than TurboQuant but avoids several TQ-specific bugs. Used in `tools-text.yml` and `dual.yml`. The PN8 Genesis patch (backport of vllm#40849) makes the MTP draft head inherit the target model's online-quant config, freeing ~800–900 MiB on the fp8+MTP path and closing Cliff 1 there.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Speculative decoding
+
+<AccordionGroup>
+  <Accordion title="Speculative decoding">
+    A technique where a fast "draft" mechanism predicts several tokens ahead, then the full model verifies them in one forward pass. When the draft is mostly right (high acceptance rate), you get multiple tokens per verification step and effective TPS increases dramatically. The two mechanisms in this stack are MTP (draft head built into the model) and DFlash (separate draft model).
+  </Accordion>
+  <Accordion title="MTP — Multi-Token Prediction">
+    Multi-Token Prediction — a spec-decode head built directly into Qwen3.6-27B. Lorbus's AutoRound quantization preserves this head in BF16 (not INT4), so vLLM can load and use it. Club-3090 runs MTP with `num_speculative_tokens=3`, meaning the draft head proposes 3 tokens per step. In practice, AL on code workloads reaches 3.4–3.8 (very high acceptance); on narrative prose, ~2.5–3.0. Unlike EAGLE or DFlash, MTP doesn't require a separate draft model or KV rollback, so it works on Qwen3-Next despite the DeltaNet rollback limitation.
+  </Accordion>
+  <Accordion title="DFlash N=5">
+    A custom 5-token draft model from z-lab (`z-lab/Qwen3.6-27B-DFlash`) specialized for Qwen3.6 code workloads. Used in the `vllm/dual-dflash` and `vllm/dual-dflash-noviz` composes — TP=2 only (the draft model adds VRAM that doesn't fit on a single 24 GB card). As of 2026-04-26, z-lab's DFlash model is still under training; the published 82/125 TPS numbers in `docs/DUAL_CARD.md` were measured at peak code-prompt conditions against that snapshot.
+  </Accordion>
+  <Accordion title="EAGLE">
+    SGLang's MTP equivalent — a separate small network that drafts tokens for the full model. Currently **blocked on Qwen3-Next** family (which Qwen3.6-27B belongs to) by DeltaNet hybrid attention's lack of KV rollback support in vLLM and SGLang. Tracked as [vllm#39931](https://github.com/vllm-project/vllm/issues/39931). Use MTP until rollback support lands.
+  </Accordion>
+  <Accordion title="AL — acceptance length">
+    Average number of tokens accepted per speculative-decode step. For MTP with `num_speculative_tokens=3`, the theoretical maximum AL is 4.0 (3 drafted + 1 guaranteed from the target model). In practice: AL 3.5 means the model accepts 3–4 draft tokens per round on average. Code workloads (repetitive, token-predictable) reach AL ~3.4–3.8; prose (semantically rich) sits ~2.5–3.0. AL ≥ 2.0 is the minimum threshold `verify-full.sh` asserts — below that, spec-decode is contributing negligibly.
+  </Accordion>
+  <Accordion title="Per-position acceptance">
+    The accept rate at each specific position in the draft sequence. For a 3-token draft, position 1 is almost always accepted (the next token is easy to predict); position 3 is harder. A typical code result: 92% / 86% / 71% means position-1 is right 92% of the time, position-3 only 71%. `bench.sh` doesn't report this directly, but the engine logs report it as `SpecDecoding metrics` when spec-decode is active.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Engines and infrastructure
+
+| Term | What it means |
+|---|---|
+| **vLLM** | A production-grade GPU LLM inference engine. Open source, NVIDIA-focused. Powers many cloud inference services. Club-3090 uses vLLM for all high-TPS configurations. |
+| **llama.cpp** | A lightweight CPU-and-GPU inference engine that runs on every platform. Less feature-rich than vLLM but no prefill cliffs — handles 262K context on a single 24 GB card without OOM. |
+| **SGLang** | A high-throughput serving engine with RadixAttention prefix sharing. Often beats vLLM on multi-tenant aggregate workloads, but Qwen3-Next EAGLE is blocked — not currently a club-3090 shipping option. |
+| **Genesis patches** | [Sandermage's vLLM monkey-patch tree](https://github.com/Sandermage/genesis-vllm-patches) that fixes several Qwen3-Next bugs at runtime. Mounted into vLLM's site-packages by the compose entrypoint. About 50 env-gated patches; some are targeted bugfixes, others behavioral mitigations. Club-3090 ships with the bugfix patches on by default and the behavioral overrides (P68/P69) disabled. |
+| **Cudagraph** | A CUDA optimization that records GPU operation sequences and replays them. Faster than dispatching ops individually. vLLM uses PIECEWISE cudagraph capture mode with Genesis P65 to work around a cudagraph crash that affected TQ3 + spec-decode. |
+| **OpenAI API** | The HTTP API spec (`/v1/chat/completions`, `/v1/models`, etc.) used by ChatGPT, many Claude proxies, and most OSS chat tools. Club-3090 serves this on `localhost:8020` (single-card) or `localhost:8010` (dual-card `vllm/dual`). |
+
+---
+
+## Multi-card concepts
+
+| Term | What it means |
+|---|---|
+| **TP=2 / tensor parallelism** | Splits each model layer's weight tensors across both GPUs. Both GPUs compute in parallel; results are combined via NCCL all-reduce at each layer boundary. Doubles effective VRAM to ~48 GB, enabling 262K context and higher TPS. |
+| **PP / pipeline parallelism** | An alternative multi-GPU strategy where different *layers* go on different GPUs. Not used in club-3090 — TP=2 is simpler for a 2-card setup. |
+| **NVLink** | NVIDIA's high-bandwidth GPU-to-GPU interconnect (~200 GB/s on 3090 with bridge, ~600 GB/s on H100). Not required by this stack — all dual-card configs run PCIe-only. NVLink would improve dual-card TPS but excludes most consumer rigs. |
+| **All-reduce** | The collective communication operation TP uses to sum partial results across GPUs after each layer. On PCIe-only consumer Ampere, all-reduce is ~3–5× slower than NVLink. This is the primary cost that keeps dual-card PCIe TPS below NVLink numbers. Custom all-reduce is disabled in the composes to avoid issues with the PCIe topology. |
+| **Concurrent streams** | Multiple users or agents serving simultaneously from the same engine. The KV pool is shared; each in-flight request gets a slice. `vllm/dual` supports 2 concurrent streams; `vllm/dual-turbo` supports 4. |
+
+---
+
+## Model architecture
+
+<AccordionGroup>
+  <Accordion title="Qwen3-Next / Qwen3.6-27B architecture">
+    Qwen3-Next is the Qwen team's hybrid attention architecture used in Qwen3.5/3.6. It interleaves DeltaNet (linear attention) layers with standard attention layers at a 3:1 ratio — Qwen3.6-27B specifically has 48 GDN layers and 16 standard attention layers (64 total). This hybrid design is what enables long context windows without quadratic attention costs, but it's also the source of most of the upstream issues tracked in `docs/UPSTREAM.md`.
+  </Accordion>
+  <Accordion title="DeltaNet / GDN">
+    "Gated DeltaNet" — a linear-attention layer type that replaces standard multi-head attention in 3 out of every 4 layers in Qwen3.6-27B. Linear attention is O(n) in sequence length rather than O(n²), which is why the model handles 262K context. The forward state buffers for GDN layers are what cause Cliff 2 (OOM at 60K+ single-prompt on 24 GB) — the kernel pre-allocates intermediate buffers proportional to sequence length.
+  </Accordion>
+  <Accordion title="Hybrid attention">
+    Architectures that mix standard (quadratic) attention with linear-attention or state-space layers. Qwen3-Next, Mamba-class models, and Jamba all use this approach. Hybrid attention blocks the EAGLE spec-decode path because DeltaNet layers don't support the KV cache rollback that EAGLE requires.
+  </Accordion>
+  <Accordion title="MTP head / mtp.fc">
+    The Multi-Token Prediction head — a small extra network appended to the model that learns to draft speculative tokens. In Qwen3.6-27B, this is exposed as `mtp.fc` in the weight tensors. Lorbus's AutoRound quantization specifically preserves this head in BF16 rather than quantizing it to INT4, so vLLM can load and use it for spec-decode at full precision.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Tool calling and API features
+
+| Term | What it means |
+|---|---|
+| **Tool calling** | The model emits structured calls to external functions you define — e.g., `get_weather(city="Tokyo")` — rather than answering in plain text. Your code runs the function and feeds the result back in the next message. Requires `--tool-call-parser qwen3_coder` on vLLM (set in all shipped composes) or `--jinja` on llama.cpp. |
+| **Reasoning / thinking mode** | The model emits intermediate reasoning steps before its final answer, visible in the `reasoning_content` field (vLLM) or inline `<think>...</think>` tokens (llama.cpp). Enabled via `chat_template_kwargs: {"enable_thinking": true}`. The FSM bounded-thinking variant (`vllm/bounded-thinking`) uses a grammar to constrain the think block to a structured form, making it ~30× cheaper on coding tasks. |
+| **Streaming** | Tokens arrive incrementally via Server-Sent Events (SSE) as the model generates them, rather than waiting for the complete response. Enabled with `"stream": true` in the request body. Gives faster perceived UX and lets you process partial output. |
+| **Vision** | The model accepts images alongside text input. Powered by an integrated vision tower (VPT) + multimodal projector (mmproj). Both vLLM and llama.cpp auto-load the vision tower when the compose is configured for it. Send images as base64 data URIs or HTTP URLs. |
+| **Tool prefill** | When an agent calls a tool and feeds the (potentially large) tool response back in the next turn, the next inference must "prefill" all the accumulated history including the tool output. A 25K-token tool response adds 25K tokens to the prefill cost of the follow-up request. This is the mechanism behind Cliff 1 — large tool returns can OOM on under-provisioned configs. |

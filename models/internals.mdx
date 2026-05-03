@@ -1,0 +1,210 @@
+---
+title: "Qwen3.6-27B internals: patches, cliffs, and kernels"
+description: "Engineering deep-dive: DeltaNet hybrid architecture, AutoRound INT4 rationale, MTP spec-decode, DFlash N=5, prefill cliffs, and the Marlin pad fix."
+---
+
+This page explains why the club-3090 vLLM stack for Qwen3.6-27B looks the way it does: why AutoRound INT4 instead of GPTQ or AWQ, what Genesis patches actually change in the kernel path, how MTP spec-decode achieves ~83% per-position acceptance on code, and why two distinct OOM "cliffs" emerge when you push past certain context lengths on a single 24 GB card. Read this when you're debugging a regression, tuning a new config, or evaluating whether an upstream patch applies to your workload.
+
+---
+
+## Model architecture: hybrid attention
+
+Qwen3.6-27B is a Qwen3-Next hybrid model with **48 GDN (Gated Delta Network) layers + 16 standard attention layers** interleaved throughout the network. The GDN layers implement DeltaNet — a gated linear attention variant that processes sequence state as a recurrent tensor rather than via softmax attention.
+
+This architectural choice has downstream consequences for the entire software stack:
+
+- **CUDA kernels:** vLLM's TurboQuant KV cache refuses to initialize on hybrid models by default (`NotImplementedError: TurboQuant KV cache is not supported for hybrid (attention + Mamba) models`). Genesis's P4 patch rewrites the hybrid gate to compute boundary protection only over attention layers, bypassing this check.
+- **CUDA graph capture:** The GDN continuation-prefill branch forces a `GPU → CPU` sync via `.tolist()`, which is illegal during CUDA graph capture. The local `patch_tolist_cudagraph.py` sidecar wraps both sites with `torch.cuda.is_current_stream_capturing()` guards.
+- **Cliff 2 (prefill OOM):** The GDN forward materializes an intermediate tensor `h` shaped `(B, NT, H, V, K)` where `NT = ceil(seq_len / chunk_size)`. At >60K tokens this allocation exceeds available VRAM on a single 24 GB card.
+- **EAGLE spec-decode:** Blocked by a DeltaNet rollback issue that is cross-engine architectural. MTP works; EAGLE does not. Watch vllm#39931.
+
+---
+
+## AutoRound INT4 rationale
+
+<AccordionGroup>
+  <Accordion title="Why not GPTQ or AWQ?">
+    **AutoRound INT4 (`Lorbus/Qwen3.6-27B-int4-AutoRound`) delivers +9% TPS over AWQ on this model.** The measured gap at 8K context is 51–89 TPS (AutoRound, config-dependent) vs 38 TPS (AWQ). The primary reason: AutoRound's quantization algorithm preserves the Marlin-optimal weight layout in a way that benefits the specific attention + GDN mix in Qwen3-Next.
+
+    GPTQ (palmfuture) reaches 137 TPS on dual-card at 262K but requires the `/opt/ai/vllm-src/` volume-mount path for the Marlin pad-sub-tile-n fix (see below), and the AWQ + DFlash interaction has an unresolved pad-Marlin × aux-layer bug.
+  </Accordion>
+
+  <Accordion title="The MTP head preservation requirement">
+    A vanilla `auto-round` run on Qwen3.6-27B packs the MTP fusion layer (`mtp.fc`) as INT4. vLLM's `Qwen3_5MTP` loader expects `fc.weight` but finds `fc.qweight` — a parameter name mismatch — and silently skips loading the layer. Result: MTP "loads" with zero parameters and produces **0% draft acceptance**.
+
+    Both `Lorbus/Qwen3.6-27B-int4-AutoRound` and `Intel/Qwen3.6-27B-int4-AutoRound` ship `mtp.fc.weight` as a plain unquantized BF16 tensor. This is the only upstream-distributed AutoRound INT4 that correctly supports MTP spec-decode on this model.
+
+    Quick verification: check for `mtp.fc.weight` (not `mtp.fc.qweight`) in the safetensors index.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## MTP spec-decode
+
+Qwen3.6-27B ships an integrated single-token MTP head trained jointly with the main model. The club-3090 vLLM configs run it at `num_speculative_tokens=3`, meaning each spec-decode step proposes 3 tokens forward and then verifies via the target model.
+
+Key metrics on the TQ3 + MTP K=3 path:
+
+| Workload | Per-position-1 accept rate | Acceptance length (AL) | Verified config |
+|---|---|---|---|
+| Code (quicksort, 800-token) | ~83% | ~3.34–3.51 | `long-text.yml` 180K 0.93 |
+| Narrative (800-word essay) | Lower; varies | ~3.0–3.2 | same |
+
+<Note>
+MTP AL is sensitive to `gpu-memory-utilization`. The `long-text.yml` 0.93 mem-util point (post-v7.69) measures AL 3.34–3.51 on code and 50 TPS narrative / 67 TPS code. The previous 0.95 config (pre-v7.69 Cliff 2 closure) measured AL ~4.00 on the same prompts but could not complete 60K single-prompt prefill.
+</Note>
+
+MTP × TurboQuant × CUDA graph had a confirmed corruption bug: the captured kernel ignored cached KV for spec-decode K+1 verify batches, causing both drafter and verifier to produce noise and cascade on high-bias tokens like `<tool_call>`. Genesis P65 closes this by downgrading `_cudagraph_support` from `UNIFORM_BATCH` to `UNIFORM_SINGLE_TOKEN_DECODE`, forcing `cudagraph_mode=PIECEWISE` for spec-decode.
+
+---
+
+## DFlash N=5 (dual-card code workloads)
+
+DFlash is a separately-trained draft model (z-lab fork) optimized for code. It runs in parallel with the main model on dual-card configs.
+
+| Speculator | Draft window | Code AL | Narrative AL | Tool-call AL | VRAM cost |
+|---|---|---|---|---|---|
+| MTP K=3 (default) | 3 tokens | ~3.4 | ~3.0–3.2 | ~3.0 | ~0 (head is part of the model) |
+| DFlash N=5 | 5 tokens | ~4.4–4.7 | ~2.8 | ~3.0 | ~500 MB |
+
+DFlash beats MTP on code because its larger draft model has more accurate predictions per position, it's trained on code-heavy data, and the 5-token window extracts more value from the high accept rate on structured tokens (function names, brackets, syntax).
+
+MTP wins for narrative, chat, and tool-call generation — patterns where DFlash's code-token bias doesn't help. MTP also wins when you need full 262K context: DFlash caps at 185K (with vision) or 200K (text-only) due to draft-model VRAM.
+
+<Tip>
+Use `dual-dflash.yml` for code-heavy workloads (IDE agent, test generation). Use the default `dual.yml` (FP8 + MTP) for mixed or conversational workloads.
+</Tip>
+
+---
+
+## Prefill Cliff 1: FA2 softmax_lse padding
+
+<AccordionGroup>
+  <Accordion title="What it is">
+    vLLM's FA2 backend allocates `softmax_lse` as `[num_seqs, num_heads, max_seqlen]`, where `max_seqlen` is set to `max_model_len` during CUDA graph capture (for shape stability). Even a 4128-token chunked-prefill batch reserves a `softmax_lse` buffer sized for the full `max_model_len`.
+
+    At `max_model_len = 192K` with ~16 attention layers: `1 × 32 × 192_000 × 4 bytes ≈ 24 MiB per layer`, ~380 MiB total. At 86K: ~170 MiB. The difference (~210 MiB) matches the 50–138 MiB OOM allocation observed empirically. Tracked at Dao-AILab/flash-attention#1011 (open since 2024).
+
+    **Mechanism B** (FFN intermediate buffer) fires alongside Mechanism A: the inductor-compiled FFN forward allocates `[max_num_batched_tokens, intermediate_size]` — `4128 × 17408 × 2 bytes ≈ 138 MiB` per chunk. `max_num_batched_tokens` is pinned at 4128 by the Mamba block_size constraint and cannot be lowered.
+  </Accordion>
+
+  <Accordion title="What closed it">
+    **Cliff 1 is closed as of 2026-05-02 AM** across all four TQ3 composes via two Genesis-native fixes:
+
+    - **PN17** (Genesis v7.64+): FA2 `softmax_lse` runtime clamp — frees 50–100 MiB on long-ctx paths. Closes Mechanism A.
+    - **PN12** (Genesis v7.69, native on v0.20): FFN intermediate scratch pool — pools the `SiluAndMul` output buffer instead of allocating per-chunk. Closes Mechanism B.
+
+    Prior local sidecars (`patch_pn12_ffn_pool_anchor.py`, `patch_fa_max_seqlen_clamp.py`) are dropped — both fixes are now Genesis-native in v7.69.
+
+    `tools-text.yml` (FP8+MTP) has an additional closure path via **PN8**, which makes the MTP draft head inherit FP8 quantization — saving ~600–900 MiB of draft-model footprint, giving enough activation budget to absorb the FA2 leak even without PN12/PN17.
+  </Accordion>
+
+  <Accordion title="Current status">
+    <Note>Cliff 1 is closed on all shipped TQ3 composes with Genesis v7.69. No action needed for normal use.</Note>
+
+    The architectural root cause (FA2 `max_seqlen` padding) remains unfixed upstream. Genesis PN17 and our prior P104 are runtime-clamp workarounds. If you upgrade the Genesis pin significantly, verify the PN17 anchor hasn't drifted by checking `verify-stress.sh` output.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Prefill Cliff 2: DeltaNet GDN forward OOM
+
+<AccordionGroup>
+  <Accordion title="What it is">
+    `fla.ops.chunk.chunk_gated_delta_rule_fwd` — the GDN forward pass — allocates an intermediate state tensor `h` shaped `(B, NT, H, V, K)` where `NT = ceil(seq_len / chunk_size)`. At 60K tokens with `chunk_size=256`: `NT = 235`. The total `h` allocation across 48 GDN layers is multi-GB, exceeding available VRAM on a single 24 GB card.
+
+    Unlike Cliff 1, this is not a `max_seqlen` cap-leak. The allocation is sized by actual sequence length. The fix requires a streaming/tiled GDN forward — the same principle as FlashAttention's online softmax. FlashQLA implements this for DeltaNet on Hopper (SM90+). There is no Ampere implementation today.
+  </Accordion>
+
+  <Accordion title="What closed it (at 60K)">
+    **Cliff 2 is closed at 60K single-prompt prefill as of 2026-05-02 PM** via:
+
+    1. **Genesis v7.69 (commit `2db18df`)** — ships PN32 v2 (GDN chunked-prefill at `_forward_core`), P103 worker self-install (FLA `fwd_h`+`fwd_o` orchestrator survives `exec vllm serve` spawn), and PN30 v7.69 part3 (DS conv state row-stride fix, resolves the drift-marker collision from v7.68).
+
+    2. **Local `patch_inputs_embeds_optional.py`** — backport of vllm#35975, skips the `inputs_embeds` GPU buffer for text-only models. Frees ~444 MiB at boot on the 180K + MTP K=3 path (upstream claims ~64 MiB for smaller configs; the compound savings across `gpu_model_runner.py` and `llm_base_proposer.py` are larger here).
+
+    3. **Mem-util tuning to 0.93** — Cliff 2 in practice is steady cumulative state (weights + KV pool + Mamba conv state + Genesis pools + activation residue). Lower mem-util buys activation headroom by spending KV capacity. The 0.93 sweet spot provides ~494 MiB end-of-run margin on 60K prompts while preserving AL 4.00 on MTP.
+
+    | Config | 60K result | Wall time | Notes |
+    |---|---|---|---|
+    | 0.95 (no patch) | OOM | — | Cliff 2 fires |
+    | 0.95 + vllm#35975 | OOM | — | 444 MiB freed, only 22 MiB at peak |
+    | 0.92 + vllm#35975 | PASS | 689s | ~580 MiB margin |
+    | **0.93 + vllm#35975** | **PASS** | **623s** | **Shipped. ~494 MiB margin.** |
+  </Accordion>
+
+  <Accordion title="Current limits">
+    <Warning>
+      The 60K wall is a hardware-physical limit on 24 GB single-card. 90K probes are indeterminate (>25 min curl timeout on MTP-off variant). For prompts >60K, route to dual-card TP=2 (verified at 237K single-prompt) or llama.cpp (262K, uses a streaming GDN implementation with no cliff).
+    </Warning>
+
+    TP=2 splits the GDN state buffer across cards along the head dimension. At 237K single-prompt prefill, each card holds ~118K worth of state — fits in 24 GB. Peak per-card: 23.5 GB.
+
+    llama.cpp processes GDN layers with online state updates (incremental), never materializing the full intermediate tensor. Different algorithm, different memory profile. 262K single-shot is production-safe on llama.cpp.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Marlin pad-sub-tile-n bug (vllm#40361)
+
+**Symptom:** vLLM crashes during model load on TP=2 with `RuntimeError: GPTQ_MARLIN_MIN_THREAD_N (64) > out_features`.
+
+**Root cause:** vLLM's Marlin INT4 GEMM kernel requires `out_features ≥ 64`. The Lorbus AutoRound quant has tensors with `out_features = 128` in MTP-related layers. With TP=2, those split to 64 per card — exactly at the boundary; smaller post-split shapes crash instantly.
+
+**Fix (PR #40361):** Pad the tensor's `out_features` dimension up to the kernel minimum before dispatch, then slice the result back.
+
+```python
+if out_features < GPTQ_MARLIN_MIN_THREAD_N:
+    pad_to = GPTQ_MARLIN_MIN_THREAD_N
+    weight_padded = pad_tensor(weight, pad_to)
+    output = marlin_gemm(weight_padded)
+    output = output[..., :out_features]  # slice back
+else:
+    output = marlin_gemm(weight)         # original fast path
+```
+
+Measured cost: under 0.5% TPS overhead. Status: **OPEN, MERGEABLE**, labeled `bug`. Until it lands, the dual-card composes volume-mount the patched `/opt/ai/vllm-src/` to deliver the fix without a full fork.
+
+---
+
+## TurboQuant 3-bit KV cache
+
+TurboQuant is Genesis's custom 3-bit KV cache format for Ampere SM 80–86. It provides significantly higher effective KV capacity than FP8 KV (FP8 is a 2× compression; TQ3 is approximately 5–6×) at the cost of being incompatible with standard vLLM out-of-the-box on hybrid models.
+
+Key properties on the 27B stack:
+- **Hybrid gate bypass (P4):** computes boundary protection only over attention layers, not GDN layers
+- **Custom Triton kernels (P3/P5/P6):** handle paged KV in the 3-bit layout for attention layers only; GDN layers use their own state management
+- **KV pool size:** at 180K + 0.93 mem-util, the pool accommodates ~284K tokens (KV pool is sized in tokens, not bytes, because TQ3 compresses storage)
+- **PN26b:** first public sparse-V Triton kernel for SM86 (Ampere consumer), tuned for 27B with `BLOCK_KV=8 num_warps=4 threshold=0.01`
+
+---
+
+## Genesis patch tree
+
+The Genesis tree (`github.com/Sandermage/genesis-vllm-patches`) is a runtime monkey-patcher: it loads ~50 env-gated patches at engine boot via `apply_all()`, text-patching `.py` files on disk or performing class-attribute rebinds. The patched vLLM then runs normally.
+
+<Warning>
+Genesis has two categories of patches. **Bugfixes** (PN12, PN17, P65, PN8, etc.) correct engine behavior and are safe to enable by default. **Behavioral mitigations** (P68/P69 class) rewrite `request.tool_choice` or inject prompt reminders — they override user intent and must not be default-on without a streaming + large-prompt repro. We learned this on 2026-04-29 (see club-3090 #2).
+</Warning>
+
+Anchor drift is the main maintenance hazard: Genesis text-patches search for specific code strings as anchors. When an upstream vLLM nightly changes those strings, `apply_all` reports "applied" but makes no change. Verify any Genesis pin bump by grepping the live patched files for the patch markers before drawing implementation conclusions. The P101 and PN12 silent no-op episodes on 2026-04-30 are documented examples of this failure mode.
+
+---
+
+## TP=2 and PCIe all-reduce
+
+A common expectation: doubling GPUs should double throughput. Reality on PCIe-only Ampere: per-stream TPS gain from TP=2 is ~5%.
+
+Decode is memory-bandwidth-bound. With TP=2, each card holds half the weights (good — halves per-card bandwidth requirement). But after each layer's matmul, partial results must combine via NCCL all-reduce. PCIe Gen 4 all-reduce (~32 GB/s practical) is ~3–5× slower than NVLink (~600 GB/s on H100). All-reduce overhead approximately cancels the memory-bandwidth halving.
+
+The TP=2 win is **concurrent throughput**: when 2–4 streams run simultaneously, all-reduce overhead amortizes across the larger batch. Aggregate throughput scales near-linearly to ~4 streams. `dual.yml` measures 269 TPS aggregate at n=4 concurrent streams.
+
+---
+
+## See also
+
+- [Qwen3.6-27B model reference](/models/qwen3-27b) — quantization table, VRAM allocation, recommended configs
+- [Structured CoT](/models/structured-cot) — bounded thinking benchmarks and configuration

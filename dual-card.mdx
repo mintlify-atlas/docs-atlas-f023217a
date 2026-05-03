@@ -1,0 +1,162 @@
+---
+title: 'Dual RTX 3090 deployment guide (2× 24 GB)'
+description: 'Run Qwen3.6-27B across two RTX 3090s with TP=2, PCIe-only. Covers dual.yml, dual-turbo, DFlash variants, VRAM split, and quick-start commands.'
+---
+
+Adding a second RTX 3090 gives you tensor parallelism across 48 GB of combined VRAM, which unlocks capabilities that a single card simply can't provide: 262K context with vision active, four concurrent agent streams at full context, and DFlash N=5 spec-decode that pushes code TPS past 125. All four dual-card variants run on PCIe-only — no NVLink required or used. This page covers which variant to pick, how TP=2 changes the VRAM picture, and how to get running from a cold machine.
+
+## Pick by workload
+
+| Workload | Compose | Max ctx | Narr / Code TPS | VRAM per card | Why |
+|---|---|---|---|---|---|
+| General-purpose default (vision + tools + long ctx) | `dual.yml` | **262K** (237K single-prompt verified) | **69 / 89** | ~23.6 / 24 GB | fp8 KV, 2 streams, full feature set |
+| Multi-tenant (4 concurrent agents at full ctx) | `dual-turbo.yml` | **262K** | **58 / 76** per stream (269 TPS aggregate at 4 streams) | ~19.8 / 24 GB | TQ3 KV + Genesis v7.69 PROD stack — 4.67× concurrency |
+| Peak code TPS with vision | `dual-dflash.yml` | **185K** | **82 / 125** | ~23.6 / 24 GB | DFlash N=5 + 1.75 GB draft per card, AL ~4.4 |
+| Peak code TPS, no vision | `dual-dflash-noviz.yml` | **200K** | **78 / 127** | ~23.8 / 24 GB | DFlash + no vision, +15K ctx vs `dual-dflash` |
+
+<Note>
+  **VRAM figures are per-card** under TP=2. Each card holds half the weights (~7 GB) plus its share of the KV pool. For a 2× 20 GB rig (e.g., 2× RTX 3080 20 GB), `dual.yml` and `dual-turbo.yml` should fit; the DFlash variants push past 20 GB per card and won't.
+</Note>
+
+## VRAM and TP=2 explained
+
+Tensor parallelism with two cards splits both weights and KV cache symmetrically. Each card holds ~7 GB of weights — compared to ~14 GB on single-card — and its half of the KV pool. That headroom is what makes dual-card configurations possible:
+
+- **262K context + vision + 2 streams** fits at ~23.6 GB per card on `dual.yml`. The equivalent single-card requirement would be ~33 GB.
+- **DFlash draft** adds ~1.75 GB per card — manageable with weights halved; it would crowd out KV on a single card.
+- **4 concurrent streams** via `dual-turbo.yml` uses TQ3 KV's 3-bit compactness (~0.4 bytes/token per layer×head) to fit four full-context KV pools across the two cards.
+
+Cliff 2 (DeltaNet GDN forward OOM) doesn't apply on TP=2 because the GDN intermediate state tensor is sharded across both cards along the head dimension — each card holds roughly half the state. Verified at a 237K single-prompt prefill on `dual.yml`: ~830 tokens/second prefill, peak 23.5 GB per card, no OOM.
+
+## Config details
+
+<AccordionGroup>
+  <Accordion title="dual.yml — general default (recommended)">
+    **Workload:** anything. Chat, tool agents, vision, mixed-modal. The recommended starting point for any 2× 3090 setup.
+
+    262K context, fp8 KV, MTP n=3, 2 streams, vision tower active. **Genesis-less by design** — fp8 KV doesn't trigger the cudagraph bug (#40880) that drove Genesis's existence on single-card. Runs plain vLLM nightly. Tool calls work via `--tool-call-parser qwen3_coder` + `--enable-auto-tool-choice`. All `verify-stress.sh` checks pass clean.
+
+    Strongly recommended for IDE coding agents (Cline / OpenCode / Roo / Claude Code / Cursor) — fp8 KV avoids the inductor compile-path leak that affects all four TQ3-KV variants (club-3090#16).
+  </Accordion>
+
+  <Accordion title="dual-turbo.yml — multi-tenant (4 concurrent streams)">
+    **Workload:** small teams or agent farms running 2–4 concurrent sessions. Open WebUI multi-user setups, GitHub Actions AI-PR flows, batch agent runs.
+
+    262K + TurboQuant 3-bit KV + Genesis v7.69 PROD env-var stack + 4 streams. TQ3 packs each KV slot to ~3 bits/token (vs fp8's ~8 bits/token), which is what makes four 262K KV pools fit across two cards. KV pool: 1.52M tokens total, max concurrency **4.67×**. Per-stream TPS: **58 narr / 76 code** (n=5, CV 3–5%), AL 3.39–3.51, MTP avg accept 79–84%, VRAM 19.8 GB per card.
+
+    Aggregate code throughput at n=4 streams: **269 TPS** across four concurrent streams (3.63× speedup over single-stream). Per-stream TPS at n=4 is essentially flat vs n=1 (74 vs 76 TPS code) — true parallel decoding, not interleaved. Also viable as a single-stream config if you want the largest possible KV pool.
+  </Accordion>
+
+  <Accordion title="dual-dflash.yml — peak code TPS with vision">
+    **Workload:** code-heavy single-stream work — fast iteration on quicksort-class problems, Cline traversing a large codebase, Cursor doing inline completions in a heavy file.
+
+    185K context, FP16 KV (forced by DFlash's non-causal head_size=256 path), DFlash N=5 draft from z-lab/Qwen3.6-27B-DFlash. **Code TPS: 125** vs `dual.yml`'s 89 — a real 40% jump on code prompts, driven by DFlash's higher acceptance length (AL ~4.4 vs MTP's 3.4).
+
+    Narrative TPS (82) is good but not dramatically better than `dual.yml`'s 69. The win is concentrated on code and repetitive prompts. For mixed agent traffic (code + narrative + tool schemas), prefer `dual.yml` (FP8 + MTP) until z-lab tags the draft as training-complete.
+  </Accordion>
+
+  <Accordion title="dual-dflash-noviz.yml — peak code TPS, no vision">
+    **Workload:** same as `dual-dflash.yml` but without image inputs. Reclaims the vision tower's ~1 GB per card for an extra 15K of context.
+
+    200K context, FP16 KV, DFlash N=5, `--language-model-only`. Best code TPS in the lineup at **127**. Narrative is 78 (slight drop vs the vision variant from compute distribution). Pick this if you're doing pure-text code work and prefer 200K over 185K context.
+  </Accordion>
+</AccordionGroup>
+
+## What dual-card unlocks vs single-card
+
+| Want | Single-card status | Dual-card status |
+|---|---|---|
+| 262K context + vision | `long-vision.yml` tops out at 145K; Cliff 2 fires on big single-prompt inputs | `dual.yml` — clean 262K, no Cliff 2 |
+| 4 concurrent streams at full context | Single-card serializes; KV pool too small | `dual-turbo.yml` — 4 streams, 262K each |
+| DFlash N=5 spec-decode | Blocked: DFlash needs head_size=256 + non-causal, doesn't fit single-card head-dim split | `dual-dflash.yml` / `dual-dflash-noviz.yml` |
+| Code TPS >100 | Best single-card is 67 code TPS | 125–127 code TPS (DFlash variants) |
+| Single prompt >60K tokens on vLLM | Cliff 2 fires; max safe is 60K | **237K single-prompt verified** on `dual.yml` — TP=2 splits GDN state across cards |
+
+## Quick start
+
+<Steps>
+  <Step title="Run setup and clone vLLM source">
+    The dual variants mount a patched `marlin.py` from a local vLLM source clone — required for AutoRound W4A16 at TP=2 where output-dim shards fall below 64.
+
+    ```bash
+    bash scripts/setup.sh qwen3.6-27b
+
+    # Required for all dual variants — clone vLLM source
+    sudo mkdir -p /opt/ai && sudo chown $USER /opt/ai
+    git clone https://github.com/vllm-project/vllm.git /opt/ai/vllm-src
+    ```
+  </Step>
+
+  <Step title="Boot via wizard or direct variant">
+    ```bash
+    # Interactive wizard (detects GPU count automatically)
+    bash scripts/launch.sh
+
+    # Or launch a specific variant directly
+    bash scripts/launch.sh --variant vllm/dual              # general default
+    bash scripts/launch.sh --variant vllm/dual-turbo        # 4 concurrent streams
+    bash scripts/launch.sh --variant vllm/dual-dflash       # peak code TPS + vision
+    bash scripts/launch.sh --variant vllm/dual-dflash-noviz # peak code TPS, no vision
+    ```
+  </Step>
+
+  <Step title="Download the DFlash draft model (DFlash variants only)">
+    Without this, vLLM falls back silently to baseline bf16 decode (~25 TPS instead of 125).
+
+    ```bash
+    WITH_DFLASH_DRAFT=1 bash scripts/setup.sh qwen3.6-27b
+    ```
+  </Step>
+
+  <Step title="Run a sanity check">
+    ```bash
+    curl -sf http://localhost:8020/v1/chat/completions \
+      -H "Content-Type: application/json" \
+      -d '{"model":"qwen3.6-27b-autoround","messages":[{"role":"user","content":"Capital of France?"}],"max_tokens":200}'
+    ```
+  </Step>
+
+  <Step title="Switch variants later">
+    ```bash
+    bash scripts/switch.sh vllm/dual-dflash    # switch to DFlash
+    bash scripts/switch.sh --list              # show all available variants
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+  **DFlash prereq:** `dual-dflash.yml` and `dual-dflash-noviz.yml` require the z-lab/Qwen3.6-27B-DFlash draft model. If it's missing, vLLM falls back silently to baseline bf16 decode at ~25 TPS — with no error message. Always run `WITH_DFLASH_DRAFT=1 bash scripts/setup.sh qwen3.6-27b` before launching a DFlash variant for the first time.
+</Warning>
+
+## Performance summary
+
+All four variants re-benched 2026-05-01 PM on vLLM `0.20.1rc1.dev16+g7a1eb8ac2` + Genesis v7.65 dev tip (n=5 measured + 3 warmup per prompt):
+
+| Compose | Max ctx | Narr / Code TPS | TTFT | Concurrency | Vision | Best for |
+|---|---|---|---|---|---|---|
+| `dual.yml` | 262K | 69 / 89 | ~145 ms | 2 | Yes | General default |
+| `dual-turbo.yml` | 262K | 58 / 76 per stream (269 agg @ 4) | ~110 ms | 4 | Yes | Multi-tenant |
+| `dual-dflash.yml` | 185K | 82 / 125 | ~140 ms | 1 | Yes | Code + vision |
+| `dual-dflash-noviz.yml` | 200K | 78 / 127 | ~145 ms | 1 | No | Pure-text code |
+
+## Common pitfalls
+
+### PCIe allreduce overhead (no NVLink)
+
+All dual-card composes set `--disable-custom-all-reduce`. Without it, vLLM tries a custom CUDA path that assumes NVLink topology and crashes on PCIe rigs. The trade is some allreduce latency on every layer — which is why per-stream TPS is lower than you'd see on an A100 dual setup with NVLink. This stack is intentionally PCIe-tested; NVLink bridges are not recommended.
+
+### `dual.yml` is Genesis-less by design
+
+The single-card cliffs and the cudagraph bug (#40880) that drove Genesis's existence don't fire on `dual.yml` — fp8 KV + 2 streams + 262K has plenty of headroom. `dual.yml` runs plain vLLM nightly without any Genesis patch tree. Genesis is active in `dual-turbo.yml` for its TQ3 spec-verify path.
+
+### DFlash variants force FP16 KV
+
+DFlash's `combine_hidden_states` path requires `head_size=256` + non-causal, which forces FP16 KV on Ampere. There is no fp8 or TurboQuant alternative for this path today (tracked at vllm#40334). When that upstream PR lands, `--dtype bfloat16` can be dropped.
+
+### Marlin pad-sub-tile-n mount dependency
+
+The dual variants mount a patched `marlin.py` read-only into the container — required for AutoRound W4A16 at TP=2 where output-dim shards fall below 64. You must clone vLLM source to `/opt/ai/vllm-src/` before booting any dual variant. When vllm#40361 lands upstream, the mount will be dropped.
+
+### Single-stream users on dual hardware
+
+If you're the sole user of a dual-card rig, most of the hardware sits idle during single-stream decode. The win shows up at concurrency (4 streams on `dual-turbo.yml`) or when you need DFlash. For solo workloads, a well-tuned single-card config is often the better cost point.

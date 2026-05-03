@@ -1,0 +1,210 @@
+---
+title: "Structured CoT: bounded thinking on RTX 3090"
+description: "GBNF grammar constraints on Qwen3.6-27B's thinking block: 30× cheaper reasoning, +4.3pp HE+ and +24pp LCB v6 accuracy gains versus free thinking."
+---
+
+Qwen3.6-27B is a thinking model: the `<think>...</think>` block before each answer typically runs ~3000 tokens on coding problems. On a single RTX 3090 with a 4096-token `max_tokens` cap, the model routinely burns its entire budget reasoning and never emits any code. Structured CoT solves this by constraining the thinking block to a 3-line `GOAL/APPROACH/EDGE` plan using a GBNF grammar enforced inside the `<think>` block via vLLM's xgrammar engine. The result is ~30× compression of thinking tokens, ~10× faster wall-clock per problem, and — because the model stops exhausting `max_tokens` before producing output — measurably higher pass@1 on coding benchmarks.
+
+---
+
+## Bench results
+
+Full HumanEval+ 164 + LiveCodeBench v6 50 (post-2025-01-01 LeetCode functional problems), greedy `temp=0`, `max_tokens=4096`. Three modes tested per problem:
+
+- **FREE** — standard thinking-mode generation, no grammar
+- **FSM** — GBNF grammar enforced inside the `<think>` block via vLLM xgrammar
+- **PROMPT_TERSE** — system prompt requests the same compact format; no grammar (control for "did the prompt do the work, or did the grammar?")
+
+### HumanEval+ (164 problems)
+
+| Mode | pass@1 | Mean think tokens | Wall per problem |
+|---|---|---|---|
+| FREE | 88.4% (145/164) | 2950 | ~64s |
+| **FSM** | **92.7%** (152/164) | **96** | **~6s** |
+| PROMPT_TERSE | 92.1% (151/164) | 68 | ~6s |
+
+**FSM vs FREE: 30.7× compression, +4.3pp pass@1.**
+
+### LiveCodeBench v6 (50 problems)
+
+| Mode | pass@1 | Mean think tokens | Wall per problem |
+|---|---|---|---|
+| FREE | 42.0% (21/50) | 3797 | ~117s |
+| **FSM** | **66.0%** (33/50) | **145** | **~30s** |
+| PROMPT_TERSE | 64.0% (32/50) | 937 | ~38s |
+
+**FSM vs FREE: 26.2× compression, +24.0pp pass@1.**
+
+### Comparison to the published reference
+
+[andthattoo/structured-cot](https://github.com/andthattoo/structured-cot) benched the same technique on Qwen3.6-35B-A3B MoE Q4_K_M / 1× H100 / llama.cpp. Different model, quant family, and engine — same Qwen3-Next family, same grammar.
+
+| | Their HE+ | Our HE+ | Their LCB v6 | Our LCB v6 |
+|---|---|---|---|---|
+| FREE pass@1 | 92.1% | 88.4% | 50% | 42% |
+| FSM pass@1 | 92.7% | **92.7%** | 64% | **66%** |
+| FSM − FREE Δ | +0.6pp | **+4.3pp** | +14pp | **+24pp** |
+| FSM compression | 22.4× | **30.7×** | 43.3× | 26.2× |
+
+Our FSM pass@1 lands within 2pp of theirs on both benchmarks. Our accuracy delta is larger because our FREE baseline is weaker — 23 of FREE's 29 LCB v6 failures and 15 of its 19 HE+ failures are `empty_code` (model exhausted `max_tokens` reasoning and never emitted code). FSM dodges the `max_tokens` trap structurally, which is a real product win at production token caps.
+
+<Note>
+The compression effect is the reliably-real win. If you re-bench at `max_tokens=8192`, the FREE baseline recovers and the FSM accuracy delta shrinks toward andthattoo's published +0.6pp / +14pp. The 30× / 26× compression remains regardless.
+</Note>
+
+---
+
+## When to use it
+
+Pick `bounded-thinking.yml` when **all three** of the following apply:
+
+1. You're calling the API with `extra_body={"structured_outputs": {...}}` (grammar, JSON, regex, etc.)
+2. You want bounded thinking cost as a structural guarantee — not just "the prompt asks nicely"
+3. Your workload tolerates a ~10% per-token TPS hit in exchange for ~30× cheaper think output (per-problem wall-clock is faster, not slower)
+
+Pick `long-text.yml` (the regular variant) otherwise. The two composes are otherwise identical: same 180K context, same MTP n=3, same TQ3 KV, same Genesis v7.69 patches. The only difference is one vLLM flag — `--structured-outputs-config.enable_in_reasoning true` — which is what makes grammar enforcement actually fire inside the `<think>` block on this stack.
+
+---
+
+## How to use it
+
+<Steps>
+  <Step title="Boot the compose">
+    ```bash
+    cd /path/to/club-3090
+    bash scripts/launch.sh --variant vllm/bounded-thinking
+    ```
+
+    Or directly:
+
+    ```bash
+    cd models/qwen3.6-27b/vllm/compose
+    docker compose -f docker-compose.bounded-thinking.yml up -d
+    ```
+
+    Endpoint: `http://localhost:8020/v1`. Override with `PORT=...`.
+  </Step>
+
+  <Step title="Define a grammar">
+    The grammar constrains only the `<think>` block contents. Qwen3.6's chat template auto-prefixes `<think>\n`; the model emits `</think>\n\n` itself. Drop the leading `<think>\n` from andthattoo's original grammar file, since the template already emits it:
+
+    ```gbnf
+    root  ::= think code
+    think ::= "GOAL: " line "APPROACH: " line "EDGE: " line "</think>\n\n"
+    line  ::= [^\n]+ "\n"
+    code  ::= [\x09\x0A\x0D\x20-\x7E]+
+    ```
+  </Step>
+
+  <Step title="Send requests">
+    Pass the grammar in `extra_body.structured_outputs.grammar` — not in the top-level `extra_body.grammar` field, which is what andthattoo's original eval script uses. That one-line difference is what the vLLM port requires:
+
+    ```python
+    from openai import OpenAI
+
+    client = OpenAI(base_url="http://localhost:8020/v1", api_key="dummy")
+
+    GRAMMAR = open("grammars/fsm_grammar_no_open.gbnf").read()
+
+    r = client.chat.completions.create(
+        model="qwen3.6-27b-autoround",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are an expert Python programmer. "
+                    "Think only inside the required <think> block. "
+                    "After </think>, output runnable Python code directly."
+                ),
+            },
+            {"role": "user", "content": "Write a function add(a, b) that returns the sum."},
+        ],
+        max_tokens=512,
+        temperature=0.0,
+        extra_body={"structured_outputs": {"grammar": GRAMMAR}},
+    )
+
+    m = r.choices[0].message
+    reasoning = (getattr(m, "model_extra", {}) or {}).get("reasoning")
+    print("think:", reasoning)
+    print("code :", m.content)
+    ```
+
+    The `reasoning` field contains exactly `GOAL: ... APPROACH: ... EDGE: ...`. The `content` field contains the runnable code.
+  </Step>
+</Steps>
+
+---
+
+## Configuration options
+
+| Option | Value | Notes |
+|---|---|---|
+| `--structured-outputs-config.enable_in_reasoning` | `true` | Required. Without this flag, grammar enforcement does not fire inside the `<think>` block on this stack. |
+| `max_tokens` | 512–4096 | With FSM, 512 is usually sufficient. FREE mode needs 4096+ to avoid the `max_tokens` trap. |
+| `temperature` | `0.0` | Greedy. Matches the bench setup. Grammar-constrained generation with nonzero temperature works but adds non-determinism. |
+| Grammar source | `grammars/fsm_grammar_no_open.gbnf` | Modified from andthattoo's original: leading `<think>\n` stripped. See Step 2 above. |
+
+---
+
+## Reproducing the bench
+
+```bash
+git clone https://github.com/andthattoo/structured-cot.git ~/structured-cot
+
+# Two patches to fsm_vs_free_eval.py:
+# 1. Line 711: extra_body={"grammar": grammar}
+#    → extra_body={"structured_outputs": {"grammar": grammar}}
+# 2. Drop the leading "<think>\n" from grammars/fsm_grammar.gbnf
+#    and save as grammars/fsm_grammar_no_open.gbnf
+
+cd ~/structured-cot
+
+python fsm_vs_free_eval.py \
+  --base-url http://localhost:8020/v1 \
+  --model qwen3.6-27b-autoround \
+  --tokenizer Qwen/Qwen3.6-27B \
+  --dataset humaneval --n-problems 164 --only all \
+  --grammar-file grammars/fsm_grammar_no_open.gbnf \
+  --max-tokens 4096 --request-timeout 600
+```
+
+Runtime: ~3h for HE+ + LCB v6 sequentially on one card (~2.5h if you run LCB on a second card in parallel).
+
+---
+
+## Honest caveats
+
+<AccordionGroup>
+  <Accordion title="Most of the accuracy gain is max_tokens trap rescue">
+    23 of FREE's 29 LCB v6 failures are `empty_code` — the model burned all 4096 tokens reasoning and never emitted code. 15 of FREE's 19 HE+ failures hit the same wall. FSM's bounded thinking dodges the trap, which is a real product win at production `max_tokens` caps, but it's not "structured CoT made the model smarter."
+
+    At `max_tokens=8192`, the FREE baseline recovers and the FSM delta shrinks toward andthattoo's +0.6pp / +14pp. Compression stays constant (30×/26×). **The compression is the reliably-real win.**
+  </Accordion>
+
+  <Accordion title="MTP × grammar non-determinism">
+    Two greedy `temperature=0` runs of the same problem on two RTX 3090s (same image, same compose, different `CUDA_VISIBLE_DEVICES`) produced different verdicts on a small fraction of problems. Likely from MTP draft-rollback non-determinism interacting with the grammar mask. Per-problem reproducibility is not guaranteed; aggregate pass rates are stable.
+  </Accordion>
+
+  <Accordion title="FSM regression cases are real">
+    6 problems on HE+ (HE/97, 101, 108, 129, 137, 151) and 3 on LCB v6: FREE solves them, FSM doesn't. The pattern is consistent — FSM produces 36–188 think tokens, the rigid `GOAL/APPROACH/EDGE` shape over-compresses, and the model loses necessary context. A 2-stage grammar (allow longer thinking on a complexity-budget signal) might bridge this.
+  </Accordion>
+
+  <Accordion title="PROMPT_TERSE is competitive">
+    On HE+, PROMPT_TERSE pass@1 is 92.1% vs FSM's 92.7%. On LCB v6, 64% vs 66%. With no grammar at all — just a system prompt asking for the compact format — the model self-disciplines well enough on most problems.
+
+    The case for FSM is **guarantees**: the grammar can't be overridden by an aggressive system prompt, can't drift on hard problems, can't exceed the bound. PROMPT_TERSE can't promise any of that.
+  </Accordion>
+
+  <Accordion title="Grammar mask adds ~10% per-token TPS overhead">
+    Grammar mask compute slows per-token throughput from ~61 to ~53 TPS. Per-problem wall-clock is still ~10× faster than FREE because output is ~30× shorter, but per-token rate is slower. If you're serving a mixed workload (some grammar, some free), account for this in capacity planning.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## See also
+
+- [Qwen3.6-27B model reference](/models/qwen3-27b) — `bounded-thinking.yml` in the recommended configs table
+- [Internals](/models/internals) — MTP spec-decode, TurboQuant 3-bit KV, Genesis patch stack
+- [andthattoo/structured-cot](https://github.com/andthattoo/structured-cot) — original technique, grammar files, eval harness

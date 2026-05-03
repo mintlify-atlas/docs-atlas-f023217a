@@ -1,0 +1,121 @@
+---
+title: 'vLLM vs llama.cpp vs SGLang: engine comparison'
+description: 'Compare all three inference engines for Qwen3.6-27B on RTX 3090 — TPS numbers, max context, feature parity, and a decision guide for your workload.'
+---
+
+This repo's primary path is **vLLM** because it has the deepest Qwen3-Next feature coverage: vision, MTP speculative decoding, TurboQuant KV compression, and full OpenAI API parity. The model also runs on **llama.cpp** (lighter, cross-platform, best for max context on a single card) and **SGLang** (high-throughput multi-tenant design — currently blocked on this hardware). Use the comparison below to pick the right engine for your workload, then follow the per-engine page for setup details.
+
+## At a glance
+
+| Engine | Status | Per-stream TPS (1× 3090) | Max ctx (1× 3090) | Vision | Tool calls | Spec-decode | OpenAI API parity |
+|---|---|---|---|---|---|---|---|
+| **vLLM** ⭐ | Validated, production-grade | 50–53 narr / 66–70 code | 48K default · 75K IDE-agent · 198K vision · 214K text-only | ✅ | ✅ | ✅ MTP n=3 | ✅ Full |
+| **llama.cpp** | Works mainline + Luce DFlash fork for spec-decode | 35–60 (varies by quant + KV type) | **262K** (Q4\_K\_M + q4\_0 KV) | ✅ (via mmproj) | ⚠️ Limited (no auto-tool-choice in server) | ✅ DFlash N=5 in fork | ⚠️ Partial |
+| **SGLang** | **Blocked** — Marlin pad-sub-tile-n bug + EAGLE spec-decode blocked by DeltaNet/GDN KV rollback | n/a (untested at this state) | n/a | ✅ | ✅ | ⚠️ EAGLE blocked on hybrid | ✅ Full |
+
+## Pros and cons
+
+<Tabs>
+  <Tab title="vLLM">
+    **Pros**
+
+    - Deepest Qwen3-Next feature support upstream — vision tower, MTP head, all attention variants
+    - TurboQuant 3-bit KV cache: reach 198K + vision or 214K text-only on a single 3090; 262K on dual-card
+    - MTP speculative decoding works out of the box on the Lorbus quant
+    - Genesis patch ecosystem (Sandermage's tree closes many compatibility edges)
+    - Full OpenAI API parity — chat, vision, tools, streaming, reasoning, structured output
+    - Active development; bugs get triaged within days
+
+    **Cons**
+
+    - Heavyweight — Docker image is ~9 GB, NVIDIA-only
+    - Longer cold-start (~2 min for compile + cudagraph capture)
+    - Sensitive to upstream API drift across nightly versions — pin to a specific nightly SHA (`7a1eb8ac` = `0.20.1rc1.dev16+g7a1eb8ac2` since 2026-05-01) to avoid this
+    - Frontier features can ship with bugs that require patching around (the whole reason this repo exists)
+
+    **When to pick:** Production, serious local work, or anything that needs the full feature set.
+  </Tab>
+  <Tab title="llama.cpp">
+    **Pros**
+
+    - Lightweight — single binary, ~50 MB; no Docker required
+    - Fastest cold-start (~30 sec from launch to first token)
+    - Lowest VRAM overhead — no inference-framework taxes
+    - GGUF support for many quant formats (Q4\_K\_M, Q5\_K\_S, IQ4\_XS, and more)
+    - Works on AMD (ROCm), Intel (oneAPI), Apple Silicon (Metal), and CPU-only — vLLM is NVIDIA-only
+    - Active community; lots of distros and wrappers (Ollama, LM Studio, LocalAI, koboldcpp)
+    - Luce DFlash fork available for DFlash N=5 spec-decode
+
+    **Cons**
+
+    - Qwen3-Next family support is still landing — needs the right binary build
+    - Server feature parity behind vLLM — upstream `llama-server` has no `--enable-auto-tool-choice`; needs a wrapper
+    - No TurboQuant equivalent — max usable context is much lower (~64K with Q4\_K\_M + f16 KV on 24 GB)
+    - Concurrent serving is single-threaded by default (server forks per request — sluggish under concurrent load)
+    - DFlash spec-decode requires a fork; mainline llama.cpp doesn't have it yet
+
+    **When to pick:** Quick experiments, embedded use, non-NVIDIA hardware, or when you want simplicity over feature completeness.
+  </Tab>
+  <Tab title="SGLang">
+    **Pros**
+
+    - Designed for high-throughput serving — RadixAttention prefix sharing, structured-output-aware scheduling
+    - Often beats vLLM by 10–30% on multi-tenant aggregate throughput when both work
+    - First-class OpenAI API parity
+    - Good support for batched structured output and constraint decoding
+
+    **Cons**
+
+    - **Currently blocked on this stack** by the Marlin pad-sub-tile-n bug (same kernel-line fix as [vllm#40361](https://github.com/vllm-project/vllm/pull/40361) applies to SGLang's Marlin call site)
+    - EAGLE spec-decode blocked separately by Qwen3-Next's DeltaNet/GDN hybrid layers not supporting KV rollback — this is an architectural issue, not SGLang-specific
+    - Smaller community than vLLM; fewer eyes on Qwen3-Next bugs
+
+    **When to pick:** Production multi-tenant serving on models that work cleanly on it — not yet Qwen3.6-27B-int4-AutoRound on 3090. Track the unblock list on the [SGLang page](/engines/sglang).
+  </Tab>
+</Tabs>
+
+## How to choose
+
+| Your priority | Pick | Why |
+|---|---|---|
+| **Full feature set, MTP spec-decode, OpenAI API parity** | vLLM + Lorbus AutoRound | This repo's path. 51–70 TPS depending on workload, all features, prefill-safe at 48K default. |
+| **Maximum context (262K) on one 3090** | llama.cpp + UD-Q3\_K\_XL or Q4\_K\_M + q4\_0 KV | Smaller quants leave 8–10 GB headroom for KV at 262K. ~35–45 TPS sustained. |
+| **Best concurrent throughput on dual 3090** | vLLM TP=2 + TurboQuant (TQ3) | 4 streams at full 262K, ~200 TPS aggregate. |
+| **Non-NVIDIA hardware (AMD / Intel / Apple)** | llama.cpp | Only engine with cross-platform support. |
+| **Lightest setup, fastest cold start** | llama.cpp | Single binary, ~30 s cold start. Good for embedded use, quick experiments. |
+| **High-throughput multi-tenant serving** | SGLang (when unblocked — currently blocked on Qwen3.6) | RadixAttention prefix sharing wins at scale. |
+
+## Quant choice within vLLM
+
+All three vLLM-compatible formats use 4-bit weight-only quantization. AutoRound is this repo's pick because Lorbus ships `mtp.fc.weight` as BF16 — the only path to working MTP spec-decode today (GPTQ-quantized MTP heads silently fail to load, yielding 0% draft acceptance). If MTP isn't a priority, GPTQ or AWQ are equally valid.
+
+| Aspect | AutoRound | GPTQ | AWQ |
+|---|---|---|---|
+| **Method** | Signed gradient descent jointly optimizing rounding + scaling | Layer-wise Hessian-based error minimization | Activation-aware salience scaling, then RTN |
+| **Calibration set** | Small (~128–512 samples) | Larger (~1024–2048) | Small–medium |
+| **Accuracy at 4-bit** | Typically slightly best on hard reasoning (MMLU/GPQA/Math) | Strong baseline; 0.5–2% behind AutoRound on average | Comparable to GPTQ; depends on tuning |
+| **Ultra-low bits (3, 2)** | Strongest below 4-bit | Degrades faster below 4-bit | Middle of the pack |
+| **Marlin kernel support** | ✅ (via [vllm#40361](https://github.com/vllm-project/vllm/pull/40361)) | ✅ (mature) | ✅ |
+| **Disk size** | ~18–19 GB | ~16.5–17 GB | ~16–17 GB |
+| **Ecosystem** | Newer, growing fast (Intel-maintained) | Most mature, broadest tool support | Strong vLLM/SGLang support |
+
+## GGUF quant options for llama.cpp
+
+| Quant | Disk | VRAM at idle | Headroom for KV at 262K | When to pick |
+|---|---|---|---|---|
+| **UD-Q3\_K\_XL** ⭐ | ~14.5 GB | ~15–16 GB | ~8–9 GB | This repo's default for llama.cpp — best accuracy/footprint balance per Benjamin Marie's eval |
+| Q4\_K\_M | ~16.8 GB | ~17–18 GB | ~6 GB | Strong quality baseline; pairs well with q4\_0 KV at 262K |
+| Q5\_K\_S | ~19 GB | ~20–21 GB | ~3 GB | Slightly higher quality if you have the headroom |
+| Q3\_K\_M | ~13.6 GB | ~14–15 GB | ~9–10 GB | When you need every spare GB for KV cache |
+
+<CardGroup cols={3}>
+  <Card title="vLLM" icon="bolt" href="/engines/vllm">
+    The validated path. Full feature set — vision, MTP spec-decode, TurboQuant KV, OpenAI API parity. 50–70 TPS on a single 3090.
+  </Card>
+  <Card title="llama.cpp" icon="microchip" href="/engines/llama-cpp">
+    The lightweight path. Best for 262K context on a single card, non-NVIDIA hardware, and zero-Docker setups.
+  </Card>
+  <Card title="SGLang" icon="chart-line" href="/engines/sglang">
+    Currently blocked on this stack. The right choice for high-throughput multi-tenant serving once unblocked.
+  </Card>
+</CardGroup>
